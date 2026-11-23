@@ -56,12 +56,6 @@ public class CareerDayLifecycleTest {
         dir.delete();
     }
 
-    private void advanceToClose() {
-        facade.getClock().play();
-        facade.getClock().tick((int) java.time.Duration.between(facade.getClock().getCurrentTime(), LocalTime.of(16, 1)).getSeconds());
-        facade.getClock().pause();
-    }
-
     @Test
     public void testEarlyDayCloseCannotAdvanceOrCreateSalary() {
         LocalDate date = facade.getClock().getCurrentDate();
@@ -90,17 +84,19 @@ public class CareerDayLifecycleTest {
         assertTrue(bbca.getDayVolume() > 0);
 
         // Tutup hari bursa
-        advanceToClose();
-        DailySessionReport report = facade.closeDayAndAdvance();
+        DailySessionReport report = GameTestSupport.settleNextDay(facade);
         assertNotNull(report);
         assertEquals(startDate, report.getDate());
 
-        // Tanggal harus maju 1 hari dan waktu kembali ke 08:30:00 (Pre-session briefing)
+        // Settlement otomatis berakhir pada midnight tanpa melewati pagi hari berikutnya.
         assertEquals(startDate.plusDays(1), facade.getClock().getCurrentDate());
-        assertEquals(LocalTime.of(8, 30, 0), facade.getClock().getCurrentTime());
+        assertEquals(LocalTime.MIDNIGHT, facade.getClock().getCurrentTime());
 
         // Statistik harian saham harus di-reset untuk hari baru
-        assertEquals(0, bbca.getDayVolume());
+        long midnightVolume = facade.getMarketEngine().getBook(bbca.getId()).getTradeHistory().stream()
+                .filter(fill -> fill.getTimestamp() >= facade.getGameTimestamp())
+                .mapToLong(com.tradingglobal3d.core.trading.TradeFill::getQuantity).sum();
+        assertEquals(midnightVolume, bbca.getDayVolume());
         assertEquals(Money.of(10500, Currency.IDR), bbca.getPreviousClosePrice());
 
         // Hari trading bertambah
@@ -111,8 +107,7 @@ public class CareerDayLifecycleTest {
     @Test
     public void testReportDoesNotCountDepositAsInvestmentProfit() {
         facade.deposit("REPORT-CAPITAL", facade.getPersonalAccount().getId(), Money.of(1000000, Currency.IDR), "Capital inflow");
-        advanceToClose();
-        DailySessionReport report = facade.closeDayAndAdvance();
+        DailySessionReport report = GameTestSupport.settleNextDay(facade);
         assertEquals(Money.of(50_000_000, Currency.IDR), report.getStartingNetWorth());
         assertEquals(Money.of(51_000_000, Currency.IDR), report.getEndingNetWorth());
         assertEquals(Money.zero(Currency.IDR), report.getDailyPnL());
@@ -122,8 +117,7 @@ public class CareerDayLifecycleTest {
     @Test
     public void testSessionReportsSurviveReloadWithoutRepeatingSettlement() throws Exception {
         facade.deposit("REPORT-FLOW", facade.getPersonalAccount().getId(), Money.of(1000000, Currency.IDR), "test");
-        advanceToClose();
-        DailySessionReport original = facade.closeDayAndAdvance();
+        DailySessionReport original = GameTestSupport.settleNextDay(facade);
 
         Money cash = facade.getPersonalAccount().getTotalCash(Currency.IDR);
         facade.save();
@@ -180,10 +174,8 @@ public class CareerDayLifecycleTest {
         facade.getCareerManager().completeMission("MIS-01");
         facade.claimMission("MIS-01"); // reputasi naik ke 30
 
-        advanceToClose();
-        facade.closeDayAndAdvance(); // Day 2
-        advanceToClose();
-        facade.closeDayAndAdvance(); // Day 3
+        GameTestSupport.settleNextDay(facade);
+        GameTestSupport.settleNextDay(facade);
 
         // Evaluasi promosi ke Senior Analyst
         CareerRank promoted = facade.evaluateCareerPromotion();
@@ -194,8 +186,7 @@ public class CareerDayLifecycleTest {
         Account personal = facade.getPersonalAccount();
         Money cashBeforeSalary = personal.getTotalCash(Currency.IDR);
 
-        advanceToClose();
-        facade.closeDayAndAdvance();
+        GameTestSupport.settleNextDay(facade);
         try {
             facade.closeDayAndAdvance();
             fail("Repeated close must not settle the next morning");

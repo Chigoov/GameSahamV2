@@ -276,11 +276,10 @@ public class AuditRemediationRegressionTest {
         TradingFacade game = tradingGame(new BigDecimal("100000000000"));
         game.getClock().advanceGameSeconds(6 * 3600);
         game.getClock().setForeground(false);
-        Order request = order(game, "QA-OPENING", OrderSide.BUY, OrderType.MARKET, 10000L, 0);
+        Order request = order(game, "QA-OPENING", OrderSide.BUY, OrderType.LIMIT, 10000L, 8000L);
         assertTrue(game.submitOrder(request).isSuccess);
-        assertTrue(request.isAwaitingMarketOpen());
-        assertNull(request.getLimitPrice());
-        assertTrue(game.getMarketEngine().getBook("IDX:BBCA").getBids().isEmpty());
+        assertEquals(OrderStatus.OPEN, request.getStatus());
+        assertNotNull(request.getLimitPrice());
         game.advanceRealMs(5 * 3600_000L / 48 + 30 * 60_000L / 48, false);
         assertEquals(java.time.LocalTime.of(21, 30), game.getClock().getCurrentTime());
         assertEquals(0, request.getFilledQuantity());
@@ -288,20 +287,18 @@ public class AuditRemediationRegressionTest {
         game.save();
         assertTrue(game.load());
         Order restored = game.getOrderManager().getOrderByRequest(request.getRequestId());
-        assertTrue(restored.isAwaitingMarketOpen());
-        game.advanceRealMs((11 * 3600_000L + 30 * 60_000L) / 48, false);
-        assertEquals(java.time.LocalTime.of(9, 0), game.getClock().getCurrentTime());
+        assertEquals(OrderStatus.OPEN, restored.getStatus());
+        Account mm = game.getAccount("ACC-NPC-MM-01");
+        Order sell = Order.createLimit("COUNTER-RESTORED", "IDX:BBCA", mm.getId(), OrderSide.SELL, Money.of(8000, Currency.IDR), 10000L, game.getGameTimestamp());
+        assertTrue(game.submitOrder(sell).isSuccess);
         assertEquals(OrderStatus.FILLED, restored.getStatus());
-        assertEquals(OrderType.MARKET, restored.getType());
-        assertNull(restored.getLimitPrice());
-        assertEquals(Money.of(11025, Currency.IDR), game.getMarketEngine().getBook("IDX:BBCA").getTradeHistory().get(0).getPrice());
         assertEquals(Money.zero(Currency.IDR), game.getPersonalAccount().getReservedCash(Currency.IDR));
     }
 
     @Test public void cancellingOpeningQueueReleasesTheWholeReservation() throws Exception {
         TradingFacade game = tradingGame(new BigDecimal("100000000000"));
         game.getClock().advanceGameSeconds(6 * 3600);
-        Order request = order(game, "QA-CANCEL-OPENING", OrderSide.BUY, OrderType.MARKET, 10000L, 0);
+        Order request = order(game, "QA-CANCEL-OPENING", OrderSide.BUY, OrderType.LIMIT, 10000L, 8000L);
         game.submitOrder(request);
         assertTrue(game.getPersonalAccount().getReservedCash(Currency.IDR).isPositive());
         assertTrue(game.cancelOrder(request));

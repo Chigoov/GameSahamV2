@@ -41,14 +41,14 @@ public class PackageP02OrderAndTrustTest {
         Instrument bbca = facade.getCatalog().getById("IDX:BBCA");
         Assert.assertNotNull(bbca);
 
-        // Advance to 08:30 WIB (market is CLOSED)
-        Assert.assertFalse("IDX must be closed at 08:30 WIB", facade.getClock().isTradingOpenFor(MarketExchange.IDX));
+        // Setup halt/suspension state on instrument (simulasi penutupan/suspensi)
+        OrderBook book = facade.getMarketEngine().getOrCreateBook(bbca);
+        book.setHaltState(com.tradingglobal3d.core.trading.TradingHaltState.SUSPENDED_CIRCUIT_BREAKER);
 
         // Setup player holding 100 shares
         personal.addPosition(new Position("BBCA", "IDX", Currency.IDR, 100, BigDecimal.valueOf(10000), BigDecimal.valueOf(10000)));
 
         // Setup opponent maker BID in order book at 9500
-        OrderBook book = facade.getMarketEngine().getOrCreateBook(bbca);
         Account mm = facade.getAccount("ACC-NPC-MM-01");
         Order mmBid = new Order("ORD-MM-BID", "REQ-MM-BID", mm.getId(), bbca.getId(), OrderSide.BUY, OrderType.LIMIT,
                 Money.of(9500L, Currency.IDR), null, 100, facade.getGameTimestamp(), Money.of(950000L, Currency.IDR));
@@ -61,12 +61,13 @@ public class PackageP02OrderAndTrustTest {
 
         Assert.assertEquals(OrderStatus.PENDING_TRIGGER, stopLoss.getStatus());
 
-        // Call evaluateTriggers while market is closed
+        // Call evaluateTriggers while instrument is halted/suspended
         facade.evaluateTriggers();
 
-        // Order MUST stay PENDING_TRIGGER, not executed when market is closed!
+        // Order MUST stay PENDING_TRIGGER, not executed when market is halted/closed!
         Assert.assertEquals("Trigger order must not execute when market is closed!", OrderStatus.PENDING_TRIGGER, stopLoss.getStatus());
         Assert.assertEquals(100L, personal.getPosition("IDX:BBCA").getQuantity());
+        book.setHaltState(com.tradingglobal3d.core.trading.TradingHaltState.NORMAL);
     }
 
     @Test

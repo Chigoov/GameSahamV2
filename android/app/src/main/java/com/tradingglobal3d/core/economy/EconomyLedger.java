@@ -16,6 +16,8 @@ import java.util.*;
 public final class EconomyLedger {
     private final List<LedgerEntry> entries = new ArrayList<>();
     private final Map<String, List<LedgerEntry>> entriesByAccount = new HashMap<>();
+    // ponytail: index immutable small matching rows once; visible trades and receipts never need reclassification.
+    private final List<LedgerEntry> compactableEntries = new ArrayList<>();
     private long sequence = 0;
     private final Map<String, LedgerEntry> processedRequests = new HashMap<>();
     private final Map<String, EnumMap<Currency, BigDecimal>> compactedCash = new HashMap<>();
@@ -82,6 +84,7 @@ public final class EconomyLedger {
 
         entries.add(entry);
         entriesByAccount.computeIfAbsent(entry.getAccountId(), key -> new ArrayList<>()).add(entry);
+        if (!isLargeNpcTrade(entry) && isInternalMatchingEntry(entry)) compactableEntries.add(entry);
         if (requestId != null && !requestId.isEmpty()) {
             processedRequests.put(requestId, entry);
         }
@@ -91,6 +94,15 @@ public final class EconomyLedger {
 
     public synchronized List<LedgerEntry> getEntries() {
         return Collections.unmodifiableList(new ArrayList<>(entries));
+    }
+
+    public synchronized int getRetainedEntryCount() {
+        return entries.size();
+    }
+
+    public synchronized List<LedgerEntry> getEntriesSince(int index) {
+        if (index < 0) throw new IllegalArgumentException("Indeks ledger tidak boleh negatif");
+        return new ArrayList<>(entries.subList(Math.min(index, entries.size()), entries.size()));
     }
 
     public synchronized int getEntryCount() {
@@ -103,29 +115,26 @@ public final class EconomyLedger {
 
     public synchronized void compactNpcTrades(Set<String> npcAccounts) {
         Set<LedgerEntry> recent = new HashSet<>();
-        Map<String, Integer> recentCounts = new HashMap<>();
-        for (int i = entries.size() - 1; i >= 0; i--) {
-            LedgerEntry entry = entries.get(i);
-            if (npcAccounts.contains(entry.getAccountId())
-                    && recentCounts.getOrDefault(entry.getAccountId(), 0) < 10) {
-                recent.add(entry);
-                recentCounts.merge(entry.getAccountId(), 1, Integer::sum);
-            }
+        for (String account : npcAccounts) {
+            List<LedgerEntry> rows = entriesByAccount.getOrDefault(account, Collections.emptyList());
+            for (int i = Math.max(0, rows.size() - 10); i < rows.size(); i++) recent.add(rows.get(i));
         }
-        java.util.function.Predicate<LedgerEntry> removable = entry -> npcAccounts.contains(entry.getAccountId())
-                && !recent.contains(entry) && !isLargeNpcTrade(entry) && isInternalMatchingEntry(entry);
-        entries.removeIf(entry -> {
-            if (!removable.test(entry)) return false;
+        Set<LedgerEntry> removed = new HashSet<>();
+        compactableEntries.removeIf(entry -> {
+            if (!npcAccounts.contains(entry.getAccountId()) || recent.contains(entry)) return false;
             BigDecimal amount = entry.getAmount().getAmount();
             compactedCash.computeIfAbsent(entry.getAccountId(), id -> new EnumMap<>(Currency.class))
                     .merge(entry.getCurrency(), entry.isCredit() ? amount : amount.negate(), BigDecimal::add);
             processedRequests.remove(entry.getRequestId(), entry);
             compactedCount++;
+            removed.add(entry);
             return true;
         });
+        if (removed.isEmpty()) return;
+        entries.removeIf(removed::contains);
         for (String account : npcAccounts) {
             List<LedgerEntry> rows = entriesByAccount.get(account);
-            if (rows != null) rows.removeIf(removable);
+            if (rows != null) rows.removeIf(removed::contains);
         }
     }
 
@@ -186,6 +195,7 @@ public final class EconomyLedger {
     public synchronized void clear() {
         this.entries.clear();
         this.entriesByAccount.clear();
+        compactableEntries.clear();
         this.processedRequests.clear();
         compactedCash.clear();
         compactedCount = 0;
@@ -198,6 +208,7 @@ public final class EconomyLedger {
             for (LedgerEntry e : savedEntries) {
                 this.entries.add(e);
                 this.entriesByAccount.computeIfAbsent(e.getAccountId(), key -> new ArrayList<>()).add(e);
+                if (!isLargeNpcTrade(e) && isInternalMatchingEntry(e)) compactableEntries.add(e);
                 if (e.getRequestId() != null && !e.getRequestId().isEmpty()) {
                     this.processedRequests.put(e.getRequestId(), e);
                 }
@@ -207,13 +218,8 @@ public final class EconomyLedger {
     }
 
     public synchronized void restoreAndCompactValidatedEntries(List<LedgerEntry> savedEntries, Set<String> npcAccounts) {
-        clear();
-        entries.addAll(savedEntries);
+        restoreEntries(savedEntries);
         compactNpcTrades(npcAccounts);
-        for (LedgerEntry entry : entries) {
-            entriesByAccount.computeIfAbsent(entry.getAccountId(), key -> new ArrayList<>()).add(entry);
-            processedRequests.put(entry.getRequestId(), entry);
-        }
         sequence = getEntryCount();
     }
 

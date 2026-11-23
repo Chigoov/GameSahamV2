@@ -46,6 +46,56 @@ public class TradingWebBridgeTest {
     }
 
     @Test
+    public void calendarReadsAreSharedAndDoNotWriteSave() throws Exception {
+        facade.save();
+        byte[] before = Files.readAllBytes(new File(testDir, "save_game_v2.json").toPath());
+        JSONObject first = new JSONObject(bridge.getCalendarAgenda());
+        JSONObject second = new JSONObject(bridge.getCalendarAgenda());
+        assertTrue(first.getBoolean("success"));
+        assertEquals(facade.getRunId(), first.getString("runId"));
+        assertEquals(first.getJSONArray("events").toString(), second.getJSONArray("events").toString());
+        assertTrue(first.getJSONArray("events").length() > 0);
+        assertArrayEquals(before, Files.readAllBytes(new File(testDir, "save_game_v2.json").toPath()));
+        assertFalse(new JSONObject(bridge.getPlatformInfo()).getBoolean("nativeCalendar"));
+        assertFalse(new JSONObject(bridge.openNativeCalendar()).getBoolean("success"));
+    }
+
+    @Test
+    public void calendarFailureIsNotAnEmptySuccess() throws Exception {
+        java.lang.reflect.Field status = TradingWebBridge.class.getDeclaredField("clockSyncResult");
+        status.setAccessible(true); status.set(bridge, "{\"success\":false,\"status\":\"FAILED\"}");
+        JSONObject result = new JSONObject(bridge.getCalendarAgenda());
+        assertFalse(result.getBoolean("success"));
+        assertFalse(result.has("events"));
+        assertTrue(result.getString("message").contains("penyelarasan"));
+    }
+
+    @Test
+    public void calendarWorkerDeliversOneResultAfterReconciliation() throws Exception {
+        java.util.concurrent.CountDownLatch delivered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<String> value = new java.util.concurrent.atomic.AtomicReference<>();
+        bridge.beginClockSync(true);
+        bridge.loadCalendarAgenda(result -> { value.set(result); count.incrementAndGet(); delivered.countDown(); });
+        assertTrue("Calendar worker did not complete", delivered.await(30, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(1, count.get());
+        assertTrue(value.get(), new JSONObject(value.get()).getBoolean("success"));
+        assertFalse(bridge.isClockSyncPending());
+    }
+
+    @Test
+    public void commodityNotesIdentifyTheActualProduct() throws Exception {
+        JSONArray products = new JSONObject(bridge.getMultiAssets()).getJSONArray("commodities");
+        assertEquals(3, products.length());
+        for (int i = 0; i < products.length(); i++) {
+            JSONObject product = products.getJSONObject(i);
+            assertTrue(product.getString("note"), product.getString("note").contains(product.getString("name")));
+            assertTrue(product.getString("note").contains("fee 0,1%"));
+            assertTrue(product.getString("note").contains("tanpa leverage"));
+        }
+    }
+
+    @Test
     public void stockbitThemesCanBeSavedWithoutRemovingLegacyThemes() throws Exception {
         JSONObject profile = new JSONObject(bridge.getPlayerProfile());
         assertEquals("STOCKBIT_DARK", profile.getJSONObject("preferences").getString("theme"));

@@ -109,6 +109,10 @@ public final class Account {
         return Collections.unmodifiableMap(positions);
     }
 
+    public boolean hasPositions() {
+        return !positions.isEmpty();
+    }
+
     public Position getPosition(String instrumentIdOrTicker) {
         Position exact = positions.get(instrumentIdOrTicker);
         if (exact != null || instrumentIdOrTicker.indexOf(':') >= 0) return exact;

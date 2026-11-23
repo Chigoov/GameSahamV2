@@ -73,7 +73,9 @@ public class Plan14GateTwoEconomicAndRecoveryTest {
         assertTrue("Save file utama harus ada", saveFile.exists());
 
         // Simpan kedua untuk memicu rotasi backup
-        game.getPersonalAccount().creditCash(Money.of(1_000_000, Currency.IDR));
+        game.getLedger().recordMutation("MUT-TEST-02", game.getPersonalAccount(),
+                com.tradingglobal3d.core.economy.LedgerEntryType.DEPOSIT,
+                Money.of(1_000_000, Currency.IDR), true, game.getGameTimestamp(), "Deposit uji rotasi backup");
         game.save();
         assertTrue("Backup file harus terbentuk setelah save kedua", backupFile.exists());
 

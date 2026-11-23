@@ -15,6 +15,43 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class SaveWritersConcurrencyRegressionTest {
+    @Test public void lockedPrimaryCancelsWithoutCopyingAndRetryCommitsOnce() throws Exception {
+        org.junit.Assume.assumeTrue(System.getProperty("os.name").startsWith("Windows"));
+        Path dir = Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "save-locked-primary-");
+        SaveManager manager = SaveManager.forDirectory(dir.toFile());
+        TradingFacade game = new TradingFacade(manager);
+        game.startInternalGame(new BigDecimal("50000000"));
+        game.save();
+        byte[] original = Files.readAllBytes(manager.getSaveFile().toPath());
+        JSONObject json = new JSONObject(new String(original, java.nio.charset.StandardCharsets.UTF_8));
+        SaveState candidate = manager.readValidatedState(json.put("savedTimestamp", json.getLong("savedTimestamp") + 1).toString());
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean interruptRetained = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread writer = new Thread(() -> {
+            try { manager.save(candidate); } catch (Throwable error) { failure.set(error); }
+            finally { interruptRetained.set(Thread.currentThread().isInterrupted()); }
+        }, "qa-locked-primary");
+        try (var locked = java.nio.channels.FileChannel.open(manager.getSaveFile().toPath(),
+                java.nio.file.StandardOpenOption.READ, com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE)) {
+            writer.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (java.util.Arrays.stream(writer.getStackTrace()).noneMatch(frame -> frame.getMethodName().equals("robustMove"))
+                    && writer.isAlive() && System.nanoTime() < deadline) Thread.sleep(5);
+            assertTrue("Writer never reached the blocked replace boundary", writer.isAlive());
+            writer.interrupt();
+            writer.join(10000);
+            assertFalse("Cancelled writer stranded", writer.isAlive());
+            assertTrue("Cancellation was swallowed: " + failure.get(), failure.get() instanceof java.io.InterruptedIOException);
+            assertTrue("Interrupted status was cleared", interruptRetained.get());
+            assertArrayEquals("Failed replace modified primary", original, Files.readAllBytes(manager.getSaveFile().toPath()));
+            assertArrayEquals("Backup must retain the committed state", original, Files.readAllBytes(manager.getBackupFile().toPath()));
+        } finally { if (writer.isAlive()) { writer.interrupt(); writer.join(10000); } }
+        assertEquals(candidate.getSavedTimestamp() - 1, SaveManager.forDirectory(dir.toFile()).load().getState().getSavedTimestamp());
+        manager.save(candidate);
+        assertEquals(candidate.getSavedTimestamp(), SaveManager.forDirectory(dir.toFile()).load().getState().getSavedTimestamp());
+        assertArrayEquals(original, Files.readAllBytes(manager.getBackupFile().toPath()));
+    }
+
     @Test public void closingCurrentBridgeCanFinishItsLastSave() throws Exception {
         Path dir = Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")), "save-closing-bridge-");
         TradingFacade game = new TradingFacade(SaveManager.forDirectory(dir.toFile()));

@@ -246,11 +246,25 @@ public final class MarketEngine {
         Account mm = accounts.get("ACC-NPC-MM-01"), retail = accounts.get("ACC-NPC-RETAIL-01");
         if (mm == null || retail == null) throw new IllegalStateException("Pelaku pasar harian belum tersedia");
         long day = java.time.Instant.ofEpochMilli(timestamp).atZone(java.time.ZoneId.of("Asia/Jakarta")).toLocalDate().toEpochDay();
+        // ponytail: this batch-local index expires with the daily call; live matching and later corporate actions keep their existing paths.
+        Map<String, Map<String, Account>> holders = new HashMap<>();
+        for (Account account : accounts.values()) for (String instrumentId : account.getPositions().keySet())
+            holders.computeIfAbsent(instrumentId, key -> new HashMap<>()).put(account.getId(), account);
         for (Instrument instrument : catalog.getActiveUniverse()) {
             OrderBook book = getOrCreateBook(instrument);
             if (!instrument.isTradable() || book.getHaltState() != TradingHaltState.NORMAL) continue;
+            Map<String, Account> participants = holders.computeIfAbsent(instrument.getId(), key -> new HashMap<>());
+            participants.put(mm.getId(), mm);
+            participants.put(retail.getId(), retail);
+            for (Map<BigDecimal, Queue<Order>> levels : List.of(book.getBids(), book.getAsks()))
+                for (Queue<Order> queue : levels.values()) for (Order resting : queue) {
+                    Account participant = accounts.get(resting.getAccountId());
+                    if (participant != null) participants.put(participant.getId(), participant);
+                }
+            // Fixed issuer baseline: normal target range 0.87..1.13 gives at most 29.89% between days; macro has its own factor.
+            double normalActivity = .87 + Math.floorMod(Objects.hash(instrument.getId(), day), 261) / 1000.0;
             long lots = Math.max(1000, Math.round((3000 + Math.floorMod(instrument.getId().hashCode(), 17001))
-                    * (.5 + Math.max(1, Math.min(9, macroIndex)) / 9.0)));
+                    * normalActivity * (.5 + Math.max(1, Math.min(9, macroIndex)) / 9.0)));
             long targetVolume = Math.multiplyExact(lots, instrument.getLotSize());
             Account seller = day % 2 == 0 ? mm : retail, buyer = seller == mm ? retail : mm;
             // ponytail: catch-up clears one funded daily batch, rather than replaying every missed NPC quote.
@@ -276,7 +290,7 @@ public final class MarketEngine {
                 String id = "DAILY-" + day + "-" + instrument.getId() + "-" + attempt;
                 Order maker = dailyOrder(id + "-M", makerAccount, instrument, up ? OrderSide.SELL : OrderSide.BUY, price, quantity, timestamp);
                 fundDailyOrder(maker, makerAccount, instrument, book, ledger, timestamp);
-                MatchingEngine.OrderResult made = matchingEngine.submitOrder(maker, makerAccount, instrument, book, ledger, accounts, timestamp);
+                MatchingEngine.OrderResult made = matchingEngine.submitOrder(maker, makerAccount, instrument, book, ledger, participants, timestamp);
                 if (!made.isSuccess) throw new IllegalStateException("Order harian ditolak: " + made.message);
                 long sweep = 0;
                 Map<BigDecimal, Queue<Order>> levels = up ? book.getAsks() : book.getBids();
@@ -289,7 +303,7 @@ public final class MarketEngine {
                 if (sweep > 0 && book.getHaltState() == TradingHaltState.NORMAL) {
                     Order taker = dailyOrder(id + "-T", takerAccount, instrument, up ? OrderSide.BUY : OrderSide.SELL, price, sweep, timestamp);
                     fundDailyOrder(taker, takerAccount, instrument, book, ledger, timestamp);
-                    MatchingEngine.OrderResult taken = matchingEngine.submitOrder(taker, takerAccount, instrument, book, ledger, accounts, timestamp);
+                    MatchingEngine.OrderResult taken = matchingEngine.submitOrder(taker, takerAccount, instrument, book, ledger, participants, timestamp);
                     if (!taken.isSuccess) throw new IllegalStateException("Transaksi harian ditolak: " + taken.message);
                     if (!taker.getStatus().isFinal()) matchingEngine.cancelOrder(taker, takerAccount, book);
                 }
@@ -323,7 +337,11 @@ public final class MarketEngine {
             boolean isExchangeClosing) {
 
         if (catalog == null || researchService == null) return;
-        for (Instrument inst : catalog.getActiveUniverse()) {
+        List<Instrument> universe = catalog.getActiveUniverse();
+        List<String> tickers = new ArrayList<>();
+        for (Instrument inst : universe) tickers.add(inst.getTicker());
+        Map<String, com.tradingglobal3d.core.research.NewsPriceTarget> targets = researchService.getActiveNewsTargets(tickers);
+        for (Instrument inst : universe) {
             if (!inst.isTradable()) continue;
             if (exchangeFilter != null && inst.getExchange() != exchangeFilter) continue;
             if (!isExchangeClosing && clock != null && !clock.isTradingOpenFor(inst.getExchange())) continue;
@@ -331,8 +349,8 @@ public final class MarketEngine {
             if (book.getHaltState() != TradingHaltState.NORMAL) continue;
 
             // Dorongan transaksi pasar dari target berita Pro/Whale aktif (T04, T05, AU54)
-            if (researchService.hasActiveNewsTarget(inst.getTicker())) {
-                com.tradingglobal3d.core.research.NewsPriceTarget target = researchService.getActiveNewsTarget(inst.getTicker());
+            if (targets.containsKey(inst.getTicker())) {
+                com.tradingglobal3d.core.research.NewsPriceTarget target = targets.get(inst.getTicker());
                 if (target != null && target.getStatus() == com.tradingglobal3d.core.research.NewsPriceTarget.TargetStatus.ACTIVE) {
                     Money ceiling = inst.getDailyCeilingPrice();
                     Money targetPrice = target.getTargetPrice();

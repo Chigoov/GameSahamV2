@@ -38,6 +38,12 @@ public class PrestigeRecoveryRegressionTest {
         assertEquals(LocalDate.of(2026, 10, 20), restored.getGameDate());
         assertEquals(restored.toJsonString(), saves.load().getState().toJsonString());
         assertArrayEquals(original, Files.readAllBytes(Paths.get(backup)));
+        SaveState newer = state(3);
+        saves.save(newer);
+        byte[] current = Files.readAllBytes(saves.getSaveFile().toPath());
+        try { saves.save(restored); fail("Ordinary stale writes must remain rejected after rollback"); }
+        catch (IllegalStateException expected) { }
+        assertArrayEquals(current, Files.readAllBytes(saves.getSaveFile().toPath()));
     }
     @Test public void invalidSourceDestinationAndCorruptRecoveryCannotReplacePrimary() throws Exception {
         File base = temporary.newFolder();

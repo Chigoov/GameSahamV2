@@ -4,11 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Game Saham 2D Portrait</title>
-    <link rel="stylesheet" href="style.css?v=stockbit-1">
+    <link rel="stylesheet" href="style.css?v=tycoon-6">
 </head>
 <body>
     <!-- Container Toast Notifikasi Realtime / Feedback Transaksi (Referensi Visual & UX) -->
     <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+    <div id="home-level-celebration" aria-hidden="true"></div>
     <a class="skip-link" href="#main-content">Lewati ke konten</a>
     <div class="app-scroll">
     <header class="app-header">
@@ -99,8 +100,8 @@
                     <h1 id="pasar-porto-title" style="font-size:1.25rem; font-weight:700; color:#FFF; margin:0;">Pasar & Portofolio</h1>
                 </div>
                 <div class="subtab-pills-bar" style="display:flex; gap:8px; background:rgba(0,0,0,0.35); padding:4px; border-radius:12px; border:1px solid var(--border);">
-                    <button type="button" class="subtab-pill active" id="subtab-btn-pasar" style="flex:1; padding:8px 0; font-size:0.9rem; font-weight:700;">Pasar</button>
-                    <button type="button" class="subtab-pill" id="subtab-btn-porto" style="flex:1; padding:8px 0; font-size:0.9rem; font-weight:700;">Portofolio</button>
+                    <button type="button" class="subtab-pill active" id="subtab-btn-pasar" aria-pressed="true" style="flex:1; padding:8px 0; font-size:0.9rem; font-weight:700;">Pasar</button>
+                    <button type="button" class="subtab-pill" id="subtab-btn-porto" aria-pressed="false" style="flex:1; padding:8px 0; font-size:0.9rem; font-weight:700;">Portofolio</button>
                 </div>
             </div>
 
@@ -116,10 +117,10 @@
                 <div class="market-filter-card" style="margin-bottom:12px;">
                     <input id="search-stock-input" class="input-field" style="margin:0 0 8px 0;" type="search" aria-label="Cari saham" placeholder="Cari kode atau nama emiten">
                     <div class="filter-chips-bar" style="display:flex; gap:6px; overflow-x:auto; padding-bottom:4px;">
-                        <button type="button" class="subtab-pill active" id="chip-filter-all" data-filter="all">Semua</button>
-                        <button type="button" class="subtab-pill" id="chip-filter-idx" data-filter="IDX">IDX</button>
-                        <button type="button" class="subtab-pill" id="chip-filter-us" data-filter="US">US</button>
-                        <button type="button" class="subtab-pill" id="chip-filter-watch" data-filter="watchlist">Pantauan</button>
+                        <button type="button" class="subtab-pill active" id="chip-filter-all" data-filter="all" aria-pressed="true">Semua</button>
+                        <button type="button" class="subtab-pill" id="chip-filter-idx" data-filter="IDX" aria-pressed="false">IDX</button>
+                        <button type="button" class="subtab-pill" id="chip-filter-us" data-filter="US" aria-pressed="false">US</button>
+                        <button type="button" class="subtab-pill" id="chip-filter-watch" data-filter="watchlist" aria-pressed="false">Pantauan</button>
                     </div>
                     <div style="display:none !important;">
                         <select id="filter-exchange-select"><option value="">Semua</option><option value="IDX">IDX</option><option value="US">US</option></select>
@@ -214,53 +215,39 @@
         </button>
     </nav>
 
-    <!-- Modal Tiket Order (Bottom Sheet) -->
-    <div id="order-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-stock-ticker">
-        <div class="modal-sheet">
-            <div class="modal-header">
-                <div>
-                    <div id="modal-stock-ticker" style="font-size:1.1rem; font-weight:600; color:var(--action);">Memuat instrumen…</div>
-                    <div id="modal-stock-price" style="font-size:0.9rem; color:var(--text-secondary);">Memuat harga…</div>
+    <div id="order-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="order-ticket-title">
+        <div class="modal-sheet order-ticket">
+            <header class="order-ticket-header"><button id="btn-close-modal" aria-label="Tutup tiket order">‹</button><h2 id="order-ticket-title">Order saham</h2><button id="btn-order-types" aria-haspopup="dialog">Limit ▾</button></header>
+            <div class="order-ticket-scroll">
+                <div class="order-instrument"><div><strong id="modal-stock-ticker">Memuat instrumen…</strong><small id="order-stock-name"></small></div><strong id="modal-stock-price">Memuat harga…</strong></div>
+                <div class="order-side-control"><button class="side-btn" data-side="BUY" aria-pressed="false">BELI</button><button class="side-btn" data-side="SELL" aria-pressed="false">JUAL</button></div>
+                <div class="order-fields">
+                    <div id="order-account-context" class="order-field-row"></div>
+                    <p id="order-mode-hint" class="order-execution-hint" role="status" hidden></p>
+                    <div class="order-field-row" id="order-price-row"><label id="order-price-label" for="order-limit-price">Harga limit</label><div class="order-stepper"><button id="order-price-minus" type="button" aria-label="Turunkan harga satu fraksi">−</button><input id="order-limit-price" class="input-field" type="number" step="any" inputmode="decimal"><button id="order-price-plus" type="button" aria-label="Naikkan harga satu fraksi">+</button></div></div>
+                    <div class="order-field-row"><label id="order-unit-label" for="order-qty">Lot</label><div class="order-stepper"><button id="order-lot-minus" type="button" aria-label="Kurangi satu unit">−</button><input id="order-qty" class="input-field" type="number" min="1" step="1" inputmode="numeric" pattern="[0-9]*" value="1"><button id="order-lot-plus" type="button" aria-label="Tambah satu unit">+</button></div></div>
+                    <div class="order-field-row"><span>Berlaku</span><strong id="order-expiry-label">Sampai dibatalkan</strong></div>
+                    <div class="order-share-slider"><input id="order-percent" type="range" min="0" max="100" value="0" aria-label="Porsi modal atau kepemilikan"><output id="order-percent-label">0%</output></div>
+                    <p id="order-est-total">Biaya dan estimasi kas ditampilkan sebelum pengiriman.</p>
                 </div>
-                <button id="btn-close-modal" aria-label="Tutup tiket order">✕</button>
+                <p id="order-error" role="alert" tabindex="-1"></p>
+                <p class="order-execution-hint">Order pemain dipenuhi utuh. Estimasi diperiksa ulang sebelum dikirim.</p>
+                <details id="order-ticket-details" open>
+                    <summary>Rincian akun &amp; pasar</summary>
+                    <div id="order-cash-summary" class="order-field-row"><span>Kas tersedia<strong id="order-cash-avail">-</strong></span><small>Tertahan <span id="order-cash-reserved">-</span></small></div>
+                    <section id="order-market-context" aria-label="Ringkasan dan antrean saham"></section>
+                </details>
             </div>
-
-            <div id="order-cash-summary" style="background:var(--surface-raised); border-radius:8px; padding:8px 12px; margin-bottom:12px; display:flex; justify-content:space-between; font-size:0.82rem;">
-                <span style="color:var(--text-secondary);">Kas Tersedia: <strong id="order-cash-avail" style="color:var(--text);">-</strong></span>
-                <span style="color:var(--text-secondary);">Tertahan: <strong id="order-cash-reserved" style="color:var(--text);">-</strong></span>
-            </div>
-
-            <div style="display:flex; gap:8px; margin-bottom:12px;">
-                <button class="btn-secondary side-btn" data-side="BUY" aria-pressed="false">BELI</button>
-                <button class="btn-secondary side-btn" data-side="SELL" aria-pressed="false">JUAL</button>
-            </div>
-
-            <fieldset id="order-type" class="order-type-options">
-                <legend>Jenis Transaksi</legend>
-                <label><input type="radio" name="order-type" value="MARKET"><span><strong>Beli/Jual Instan</strong><small>Sesuai harga pasar saat ini</small></span></label>
-                <label><input type="radio" name="order-type" value="LIMIT" checked><span><strong>Antre Harga</strong><small>Tentukan batas harga sendiri</small></span></label>
-                <label><input type="radio" name="order-type" value="STOP_LOSS"><span><strong>Batas Rugi</strong><small>Jual otomatis bila harga anjlok</small></span></label>
-                <label><input type="radio" name="order-type" value="TAKE_PROFIT"><span><strong>Target Untung</strong><small>Jual otomatis bila capai target</small></span></label>
-            </fieldset>
-            <div id="order-account-context"></div>
-            <label id="order-unit-label" for="order-qty" style="font-size:0.85rem; color:var(--text-secondary);">Jumlah unit</label>
-            <input id="order-qty" class="input-field" type="number" min="1" step="1" inputmode="numeric" pattern="[0-9]*" value="1">
-            <div id="order-pct-buttons" style="display:flex; gap:8px; margin:8px 0 12px;">
-                <button type="button" class="subtab-pill btn-order-pct" data-pct="25" style="flex:1; min-height:44px; font-size:0.82rem; font-weight:700;">25%</button>
-                <button type="button" class="subtab-pill btn-order-pct" data-pct="50" style="flex:1; min-height:44px; font-size:0.82rem; font-weight:700;">50%</button>
-                <button type="button" class="subtab-pill btn-order-pct" data-pct="75" style="flex:1; min-height:44px; font-size:0.82rem; font-weight:700;">75%</button>
-                <button type="button" class="subtab-pill btn-order-pct" data-pct="100" style="flex:1; min-height:44px; font-size:0.82rem; font-weight:700;">MAX</button>
-            </div>
-
-            <label id="order-price-label" for="order-limit-price" style="font-size:0.85rem; color:var(--text-secondary);">Harga limit</label>
-            <input id="order-limit-price" class="input-field" type="number" step="any" inputmode="numeric" placeholder="Masukkan harga limit">
-
-            <p id="order-est-total">Perkiraan Kas: Rp 0</p>
-            <p id="order-error" role="alert" tabindex="-1"></p>
-            <button id="btn-submit-order" class="btn-primary" style="margin-top:12px;">Tinjau order</button>
+            <footer class="order-ticket-footer"><button id="btn-submit-order" class="btn-primary">Tinjau order</button></footer>
+            <dialog id="order-types-dialog" aria-labelledby="order-types-title"><div class="order-types-header"><h2 id="order-types-title">Jenis order</h2><button id="btn-close-order-types" aria-label="Tutup jenis order">×</button></div><fieldset id="order-type" class="order-type-options"><legend class="sr-only">Jenis order</legend>
+                <label><input type="radio" name="order-type" value="LIMIT" checked><span><strong>Limit</strong><small>Tentukan batas harga beli atau jual.</small></span></label>
+                <label><input type="radio" name="order-type" value="MARKET"><span><strong>Market</strong><small>Gunakan harga terbaik yang tersedia.</small></span></label>
+                <label><input type="radio" name="order-type" value="STOP_LOSS"><span><strong>Batas rugi</strong><small>Jual saat harga mencapai batas rugi.</small></span></label>
+                <label><input type="radio" name="order-type" value="TAKE_PROFIT"><span><strong>Target untung</strong><small>Jual saat harga mencapai target.</small></span></label>
+            </fieldset></dialog>
         </div>
     </div>
 
-    <script src="app.js?v=stockbit-1"></script>
+    <script src="app.js?v=tycoon-3"></script>
 </body>
 </html>

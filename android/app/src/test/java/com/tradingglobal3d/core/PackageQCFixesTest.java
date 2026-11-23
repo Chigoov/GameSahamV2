@@ -88,7 +88,7 @@ public class PackageQCFixesTest {
     }
 
     @Test
-    public void testQC02_NewsCatalystRespectsExchangeSessionAndHalt() throws Exception {
+    public void testQC02_NewsCatalystUsesContinuousNightSession() throws Exception {
         File testDir = new File("build/tmp-test-qc02");
         testDir.mkdirs();
         SaveManager sm = SaveManager.forDirectory(testDir);
@@ -96,7 +96,7 @@ public class PackageQCFixesTest {
         String catJson = Files.readString(new File("android/app/src/main/assets/data/market_universe.json").toPath());
         facade.setCatalog(InstrumentCatalog.fromJsonString(catJson));
 
-        // Start game at 02:00 WIB (night: IDX is closed, US is open)
+        // Owner decision 4 November: both exchanges stay open overnight.
         GameClock nightClock = new GameClock(LocalDate.of(2026, 11, 2), LocalTime.of(2, 0, 0));
         facade.initializeNewGame(GameMode.INTERNAL_MARKET, new BigDecimal("50000000"), nightClock);
 
@@ -113,16 +113,16 @@ public class PackageQCFixesTest {
         facade.getMarketEngine().tick(nightClock, nightClock.getGameTimestamp(), facade.getCatalog(),
                 facade.getLedger(), facade.getAccountsMap(), facade.getResearchService());
 
-        // QC02: BBCA must NOT execute catalyst fill at 02:00 WIB because IDX is closed!
-        Assert.assertEquals("IDX catalyst must NOT execute when IDX is closed at 02:00 WIB",
-                bbcaPrice0, bbca.getCurrentPrice());
+        Assert.assertTrue(nightClock.isTradingOpenFor(MarketExchange.IDX));
+        Assert.assertTrue("A valid IDX catalyst can execute at 02:00 WIB", bbca.getCurrentPrice().compareTo(bbcaPrice0) > 0);
+        Money reference = bbca.getPreviousClosePrice();
 
-        // Fast forward to US close at 04:00 WIB (2 hours = 7200s)
+        // The former US closing hour is no longer a settlement boundary.
         facade.advanceWorldSecondsForTest(7200);
 
-        // QC02: At 04:00 WIB (US market close), only US instruments can be processed; IDX must remain unchanged!
-        Assert.assertEquals("IDX catalyst must NOT execute during US market close at 04:00 WIB",
-                bbcaPrice0, bbca.getCurrentPrice());
+        Assert.assertTrue(facade.getClock().isTradingOpenFor(MarketExchange.IDX));
+        Assert.assertTrue(facade.getClock().isTradingOpenFor(MarketExchange.US));
+        Assert.assertEquals(reference, bbca.getPreviousClosePrice());
     }
 
     @Test
@@ -166,6 +166,10 @@ public class PackageQCFixesTest {
 
         // Arrears should be paid down
         Assert.assertEquals("Arrears must be settled when cash is available", Money.zero(Currency.IDR), spRemaining.getAccruedUnpaidFee());
+        Assert.assertNull(risk.getShortPosition("BORROWER", "BBCA"));
+        Money afterPayment = borrower.getTotalCash(Currency.IDR);
+        risk.accrueDailyFinancingCosts(borrower, cat, ledger, BigDecimal.valueOf(15800), 4000L);
+        Assert.assertEquals("Repeating the same day cannot charge a second fee", afterPayment, borrower.getTotalCash(Currency.IDR));
     }
 
     @Test

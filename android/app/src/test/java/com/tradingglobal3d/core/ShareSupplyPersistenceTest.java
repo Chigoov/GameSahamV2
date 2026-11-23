@@ -17,6 +17,33 @@ import static org.junit.Assert.*;
 
 public class ShareSupplyPersistenceTest {
     @Rule public TemporaryFolder temp = new TemporaryFolder();
+    @Test public void newlyListedIpoSupplySurvivesColdFacadeWithOnlyBaseCatalog() throws Exception {
+        File directory = temp.newFolder();
+        TradingFacade original = game(directory, false);
+        original.advanceWorldSecondsForTest(8L * 86400);
+        assertNotNull(original.getCatalog().getById("IDX:NCLD"));
+        original.save();
+        long supply = original.getCatalog().getById("IDX:NCLD").getSharesOutstanding();
+        TradingFacade cold = game(directory, true);
+        assertEquals(supply, cold.getCatalog().getById("IDX:NCLD").getSharesOutstanding());
+        assertTrue(cold.reconcileAll());
+    }
+    @Test public void repeatedIpoTickerDoesNotReplaceOriginalSupplyBaselineOnColdLoad() throws Exception {
+        File directory = temp.newFolder();
+        TradingFacade original = game(directory, false);
+        original.advanceWorldSecondsForTest(8L * 86400);
+        original.getCorporateService().registerIpoOffering(new IpoOffering("QA-REPEATED-NCLD", "NCLD", "QA Later NCLD",
+                Currency.IDR, Money.of(550, Currency.IDR), 100, 25_000_000L, original.getClock().getCurrentDate().plusDays(1)));
+        original.advanceWorldSecondsForTest(2L * 86400);
+        assertTrue(original.getCorporateService().getIpo("QA-REPEATED-NCLD").isAllotted());
+        assertEquals(20_000_000L, original.getCatalog().getById("IDX:NCLD").getCatalogIssuedShares());
+        Money cash = original.getPersonalAccount().getTotalCash(Currency.IDR);
+        original.save();
+        TradingFacade cold = game(directory, true);
+        assertEquals(20_000_000L, cold.getCatalog().getById("IDX:NCLD").getCatalogIssuedShares());
+        assertEquals(cash, cold.getPersonalAccount().getTotalCash(Currency.IDR));
+        assertTrue(cold.reconcileAll());
+    }
     private TradingFacade game(File directory, boolean load) throws Exception {
         TradingFacade game = new TradingFacade(SaveManager.forDirectory(directory));
         game.setCatalog(InstrumentCatalog.fromJsonString(new String(Files.readAllBytes(Paths.get("src/main/assets/data/market_universe.json")), StandardCharsets.UTF_8)));

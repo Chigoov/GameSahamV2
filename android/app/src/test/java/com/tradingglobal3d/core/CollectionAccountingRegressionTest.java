@@ -15,6 +15,39 @@ import java.time.ZoneOffset;
 import static org.junit.Assert.*;
 
 public class CollectionAccountingRegressionTest {
+    @Test public void verifiedLegacyCategoryValueSurvivesCanonicalCategoryUpgrade() throws Exception {
+        for (String[] example : new String[][]{{"COL-PROP-00", "REAL_ESTATE"}, {"COL-JEW-01", "JEWELRY"}, {"COL-CAR-00", "VEHICLE"}}) {
+            CollectionManager manager = new CollectionManager();
+            var canonical = manager.getItem(example[0]);
+            assertNotNull(canonical);
+            JSONObject old = canonical.toJsonObject().put("category", example[1]);
+            long elapsed = 15;
+            java.math.BigDecimal factor;
+            if ("VEHICLE".equals(example[1])) factor = new java.math.BigDecimal("0.9985");
+            else {
+                int period = "REAL_ESTATE".equals(example[1]) ? 30 : 45;
+                int amplitude = "REAL_ESTATE".equals(example[1]) ? 300 : 500;
+                int direction = Math.floorMod(example[0].hashCode(), 2) == 0 ? 1 : -1;
+                factor = java.math.BigDecimal.ONE.add(java.math.BigDecimal.valueOf(direction * amplitude * elapsed)
+                        .divide(java.math.BigDecimal.valueOf(period * 10000L), 12, java.math.RoundingMode.HALF_UP));
+            }
+            Money anchor = Money.of(100000000, Currency.IDR);
+            Money verified = anchor.multiply(factor);
+            old.put("valuationRule", "CATEGORY_CALENDAR_V1").put("valuationAnchorDay", 20000)
+                    .put("valuationAsOfDay", 20000 + elapsed).put("valuationAnchorPrice", anchor.getAmount().toPlainString())
+                    .put("currentValuation", verified.getAmount().toPlainString());
+            assertEquals(verified, com.tradingglobal3d.core.collection.CollectibleItem.fromJsonObject(old).getCurrentValuation());
+            manager.restoreState(new JSONArray().put(old));
+            assertEquals(canonical.getCategory(), manager.getItem(example[0]).getCategory());
+            assertEquals(verified, manager.getItem(example[0]).getCurrentValuation());
+            manager.restoreState(new JSONArray(manager.exportState().toString()));
+            assertEquals(verified, manager.getItem(example[0]).getCurrentValuation());
+            String before = manager.exportState().toString();
+            JSONObject tampered = new JSONObject(old.toString()).put("currentValuation", verified.getAmount().add(java.math.BigDecimal.ONE).toPlainString());
+            assertThrows(IllegalArgumentException.class, () -> manager.restoreState(new JSONArray().put(tampered)));
+            assertEquals(before, manager.exportState().toString());
+        }
+    }
     private static final String ITEM = "COL-ART-00";
     private long time(int day) { return LocalDate.of(2026, 10, 19).plusDays(day).atTime(23, 59).toInstant(ZoneOffset.ofHours(7)).toEpochMilli(); }
     private Account account(EconomyLedger ledger, long cash) {

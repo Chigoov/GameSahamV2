@@ -34,6 +34,14 @@ import static org.junit.Assert.*;
  * serta Status Dominasi & Pengaruh Sektor Bursa.
  */
 public class DailyStreakAndMarketShockTahapS4Test {
+    @Test public void marketShockKeepsEveryInstrumentOnItsLegalPriceTick() throws Exception {
+        facade.triggerMarketShockEvent("BLACK_SWAN_SHOCK");
+        for (Instrument instrument : facade.getCatalog().getActiveUniverse()) {
+            BigDecimal price = instrument.getCurrentPrice().getAmount();
+            assertEquals(instrument.getId() + " price " + price, 0,
+                    price.remainder(instrument.getExchange().getTickSize(price)).compareTo(BigDecimal.ZERO));
+        }
+    }
     private File testDir;
     private TradingFacade facade;
 

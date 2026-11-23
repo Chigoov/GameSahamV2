@@ -95,4 +95,63 @@ public class OfflineProgressAndAbsenceReportTest {
         facade.dismissOfflineCatchupReport();
         assertNull("Setelah dismiss, laporan harus bersih", facade.getLastOfflineCatchupReport());
     }
+
+    @Test
+    public void companySummaryMatchesActualReportsAfterOfflineSettlementAndReload() throws Exception {
+        facade.getCareerManager().restoreState(facade.getCareerManager().exportState()
+                .put("rank", "PORTFOLIO_MANAGER").put("days", 7).put("reputation", 80));
+        String companyId = "QA-OFFLINE-COMPANY";
+        facade.foundCompany(companyId, "Usaha QA", "Jasa", Money.of(25_000_000, Currency.IDR));
+        JSONObject unclosed = new JSONObject(facade.getSnapshotJson()).getJSONArray("companySummaries").getJSONObject(0);
+        assertTrue(unclosed.isNull("latestOperations"));
+        assertFalse(unclosed.has("operationalReports"));
+        JSONObject absence = facade.reconcileOfflineElapsed(3_600_000L);
+        var reports = facade.getCompanyOperationsReports(companyId).getJSONArray("reports");
+        assertEquals(2, reports.length());
+        BigDecimal actual = new BigDecimal(reports.getJSONObject(0).getString("netCashflow"))
+                .add(new BigDecimal(reports.getJSONObject(1).getString("netCashflow")));
+        JSONObject summary = absence.getJSONObject("companyOperations");
+        assertEquals(2, summary.getInt("days"));
+        assertEquals(0, actual.compareTo(new BigDecimal(summary.getString("netCashflow"))));
+        JSONObject closed = new JSONObject(facade.getSnapshotJson()).getJSONArray("companySummaries").getJSONObject(0);
+        assertTrue(reports.getJSONObject(1).similar(closed.getJSONObject("latestOperations")));
+        assertFalse(closed.has("operationalReports"));
+        JSONObject oldFullRoute = facade.getCompaniesJson().getJSONArray("companies").getJSONObject(0);
+        assertEquals(oldFullRoute.getString("cash"), closed.getString("cash"));
+        facade.save();
+        assertTrue(facade.load());
+        assertTrue(reports.similar(facade.getCompanyOperationsReports(companyId).getJSONArray("reports")));
+    }
+
+    @Test
+    public void companyRecapIncludesDaysCommittedByBackgroundWorkerBeforeColdReopen() throws Exception {
+        facade.getCareerManager().restoreState(facade.getCareerManager().exportState()
+                .put("rank", "PORTFOLIO_MANAGER").put("days", 7).put("reputation", 80));
+        String companyId = "QA-BACKGROUND-COMPANY";
+        facade.foundCompany(companyId, "Usaha QA", "Jasa", Money.of(25_000_000, Currency.IDR));
+        long start = facade.getLastRealTimeAnchor();
+        var zone = java.time.ZoneOffset.ofHours(7);
+        facade.setRealTimeClock(java.time.Clock.fixed(java.time.Instant.ofEpochMilli(start), zone));
+        facade.onAppLifecycleChanged(false);
+
+        TradingFacade worker = new TradingFacade(SaveManager.forDirectory(tempDir));
+        worker.setCatalog(facade.getCatalog());
+        worker.setRealTimeClock(java.time.Clock.fixed(java.time.Instant.ofEpochMilli(start + 1_800_000L), zone));
+        assertTrue(worker.startOrResume(false));
+        assertFalse(worker.getClock().isForeground());
+        assertEquals(1, worker.getCompanyOperationsReports(companyId).getJSONArray("reports").length());
+        worker.setRealTimeClock(java.time.Clock.fixed(java.time.Instant.ofEpochMilli(start + 3_600_000L), zone));
+        worker.syncClock();
+        worker.save();
+        assertTrue(worker.startOrResume(true));
+
+        JSONObject recap = worker.getLastOfflineCatchupReport();
+        assertTrue(recap.getBoolean("hasReport"));
+        assertTrue(recap.getBoolean("companyOnly"));
+        assertEquals(2, recap.getJSONObject("companyOperations").getInt("days"));
+        assertEquals(2, worker.getCompanyOperationsReports(companyId).getJSONArray("reports").length());
+        worker.dismissOfflineCatchupReport();
+        assertNull(worker.onAppLifecycleChanged(true));
+        assertNull(worker.getLastOfflineCatchupReport());
+    }
 }

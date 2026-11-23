@@ -624,15 +624,9 @@ public class DomainAccountSaveTest {
     public void testDayCloseAfterReloadDoesNotDuplicateSalaryFeeDividend() throws Exception {
         Account personal = facade.getPersonalAccount();
 
-        // Majukan waktu ke 16:01 WIB
-        facade.getClock().play();
-        facade.getClock().tick((int) java.time.Duration.between(facade.getClock().getCurrentTime(), LocalTime.of(16, 1)).getSeconds());
-        facade.getClock().pause();
-
-        String requestId = "REQ-DAY-CLOSE-ONCE";
-        org.json.JSONObject receipt1 = facade.closeDay(requestId);
+        var receipt1 = GameTestSupport.settleNextDay(facade);
         assertNotNull(receipt1);
-        int ledgerCountBefore = facade.getLedger().getEntries().size();
+        int ledgerCountBefore = facade.getLedger().getEntriesForAccount(personal.getId()).size();
         Money netWorthBefore = personal.getTotalCash(Currency.IDR);
 
         // Save ke disk
@@ -642,14 +636,15 @@ public class DomainAccountSaveTest {
         TradingFacade restored = new TradingFacade(saveManager);
         assertTrue(restored.load());
 
-        // Panggil closeDay dengan requestId yang sama -> harus idempoten (mengembalikan receipt yang sama tanpa menambah mutasi)
-        org.json.JSONObject receipt2 = restored.closeDay(requestId);
+        restored.advanceWorldSecondsForTest(1);
+        var receipt2 = restored.getCareerManager().getSessionReports().get(0);
         assertNotNull(receipt2);
-        assertEquals(receipt1.getString("endingNetWorth"), receipt2.getString("endingNetWorth"));
-        assertEquals(receipt1.getString("salary"), receipt2.getString("salary"));
+        assertEquals(1, restored.getCareerManager().getSessionReports().size());
+        assertEquals(receipt1.getEndingNetWorth(), receipt2.getEndingNetWorth());
+        assertEquals(receipt1.getSalaryReceived(), receipt2.getSalaryReceived());
 
         assertEquals("Ledger tidak boleh bertambah saat request idempoten dipanggil ulang",
-                ledgerCountBefore, restored.getLedger().getEntries().size());
+                ledgerCountBefore, restored.getLedger().getEntriesForAccount(personal.getId()).size());
         assertEquals("Net worth tidak boleh berubah saat request idempoten",
                 netWorthBefore, restored.getPersonalAccount().getTotalCash(Currency.IDR));
 

@@ -161,7 +161,7 @@ public final class MutualFundManager {
 
     public synchronized void restoreState(JSONArray arr) throws JSONException {
         MutualFundManager staged = new MutualFundManager();
-        if (arr == null || arr.length() != staged.funds.size()) throw new IllegalArgumentException("Katalog reksa dana tersimpan tidak lengkap");
+        if (arr == null) throw new IllegalArgumentException("Katalog reksa dana tersimpan tidak lengkap");
         Set<String> seen = new HashSet<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject obj = arr.getJSONObject(i);
@@ -170,6 +170,9 @@ public final class MutualFundManager {
             if (fund == null || !seen.add(id)) throw new IllegalArgumentException("ID reksa dana tidak dikenal/duplikat");
             fund.restoreState(obj);
         }
+        // Only the complete original three-fund catalog may gain empty products during upgrade.
+        if (seen.size() != staged.funds.size() && !seen.equals(Set.of("FUND-MM-01", "FUND-FI-01", "FUND-EQ-01")))
+            throw new IllegalArgumentException("Katalog reksa dana tersimpan tidak lengkap");
         funds.clear(); funds.putAll(staged.funds);
     }
 }

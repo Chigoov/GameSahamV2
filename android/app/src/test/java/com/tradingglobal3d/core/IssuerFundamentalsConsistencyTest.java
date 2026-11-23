@@ -97,6 +97,6 @@ public class IssuerFundamentalsConsistencyTest {
             assertNotNull(val.getString("der"));
             assertNotNull(val.getString("dividendYield"));
         }
-        assertEquals("Harus menguji seluruh 100 emiten aktif", 100, count);
+        assertEquals("Harus menguji seluruh emiten aktif", facade.getCatalog().getActiveUniverse().size(), count);
     }
 }

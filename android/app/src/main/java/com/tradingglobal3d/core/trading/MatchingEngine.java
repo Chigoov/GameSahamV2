@@ -815,6 +815,7 @@ public final class MatchingEngine {
     private void recordMarketPrice(Instrument instrument, Money price, long quantity, Collection<Account> accounts) {
         instrument.updatePrice(price, quantity);
         for (Account account : accounts) {
+            if (!account.hasPositions()) continue;
             Position position = account.getPosition(instrument.getId());
             if (position != null) position.updateMarketPrice(price.getAmount());
         }

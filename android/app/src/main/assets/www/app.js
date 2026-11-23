@@ -44,6 +44,22 @@
         return Number.isFinite(amount) ? (currency === 'IDR' ? 'Rp' : currency === 'USD' ? 'US$' : currency) + ' ' + amount.toLocaleString('id-ID',{minimumFractionDigits:fractionDigits, maximumFractionDigits:fractionDigits}) : 'Belum tersedia';
     }
 
+    function formatNav(val) {
+        if (val == null || val === '') return 'Rp -';
+        const num = Number(val);
+        if (!Number.isFinite(num)) return 'Rp ' + val;
+        return 'Rp ' + num.toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+    }
+
+    function safeJsonParse(raw, fallback = null) {
+        if (!raw || typeof raw !== 'string') return raw && typeof raw === 'object' ? raw : fallback;
+        try {
+            return JSON.parse(raw);
+        } catch (e) {
+            return fallback;
+        }
+    }
+
     function parseCleanPrice(val) {
         if (val == null) return 0;
         if (typeof val === 'number') return val;
@@ -62,6 +78,18 @@
 
     let clockSyncRunning = false;
     let clockSyncBlocked = false;
+    let nativeCalendarVisible = false;
+    const pendingViewReads = new Map();
+    function deferViewRead(render, ...args) {
+        if (!clockSyncRunning) return false;
+        const waiting = pendingViewReads.has(render);
+        pendingViewReads.set(render, {args, tab:currentTab, layer:flowPanel});
+        if (!waiting) clockSyncPromise.then(() => {
+            const requested = pendingViewReads.get(render); pendingViewReads.delete(render);
+            if (requested && currentTab === requested.tab && flowPanel === requested.layer) render(...requested.args);
+        }, () => pendingViewReads.delete(render));
+        return true;
+    }
     let isUserScrolling = false;
     let scrollSettledTimer = null;
     let pendingSnapshot = null;
@@ -86,7 +114,9 @@
             if (typeof native !== 'function') return native;
             return (...args) => {
                 const control = ['beginClockSync', 'getClockSyncStatus', 'saveGame', 'getPendingBackupRecoveryOffer',
-                    'confirmBackupRecovery', 'rejectBackupRecovery', 'getPlatformInfo', 'onAppLifecycleChanged'].includes(method);
+                    'confirmBackupRecovery', 'rejectBackupRecovery', 'getPlatformInfo', 'onAppLifecycleChanged',
+                    'getNotificationSettings', 'updateNotificationSettings', 'getNotificationHistory', 'requestNotificationPermission',
+                    'openNotificationPermissionSettings', 'consumeNotificationDestination', 'openNativeCalendar'].includes(method);
                 const read = /^(get|preview|quote|list|can)(?=[A-Z])/.test(method);
                 const key = JSON.stringify([method, args]);
                 if ((clockSyncRunning || clockSyncBlocked) && !control) {
@@ -97,6 +127,10 @@
                     throw new Error('Transaksi menunggu penyelarasan dan penyimpanan progres.');
                 }
                 const result = native.apply(target, args);
+                if (['startNewGame', 'confirmPrestige', 'confirmBackupRecovery'].includes(method) && safeJsonParse(result)?.success) {
+                    try { localStorage.removeItem('game_last_snapshot'); } catch (unavailableCache) {}
+                    lastSnapshotCacheAt = -Infinity;
+                }
                 if (read) {
                     bridgeReadCache.set(key, result);
                     if (bridgeReadCache.size > 200) bridgeReadCache.delete(bridgeReadCache.keys().next().value);
@@ -123,21 +157,34 @@
         keuangan: document.getElementById('view-keuangan'),
         riset: document.getElementById('view-riset')
     };
+    document.getElementById('main-content')?.addEventListener('click', event => {
+        const button = event.target.closest('[data-keuangan-subtab], [data-firma-subtab]');
+        if (button?.dataset.keuanganSubtab) loadKeuanganView(button.dataset.keuanganSubtab);
+        else if (button?.dataset.firmaSubtab) loadFirmaView(button.dataset.firmaSubtab);
+    });
 
     let currentPasarPortoSubtab = 'pasar';
 
     function setPasarPortoSubtab(sub) {
+        const changed = currentPasarPortoSubtab !== sub;
         currentPasarPortoSubtab = sub;
         const btnPasar = document.getElementById('subtab-btn-pasar');
         const btnPorto = document.getElementById('subtab-btn-porto');
         const cPasar = document.getElementById('subtab-content-pasar');
         const cPorto = document.getElementById('subtab-content-porto');
-        if (btnPasar) btnPasar.classList.toggle('active', sub === 'pasar');
-        if (btnPorto) btnPorto.classList.toggle('active', sub === 'porto');
+        if (btnPasar) {
+            btnPasar.classList.toggle('active', sub === 'pasar');
+            btnPasar.setAttribute('aria-pressed', String(sub === 'pasar'));
+        }
+        if (btnPorto) {
+            btnPorto.classList.toggle('active', sub === 'porto');
+            btnPorto.setAttribute('aria-pressed', String(sub === 'porto'));
+        }
         if (cPasar) cPasar.style.display = sub === 'pasar' ? 'block' : 'none';
         if (cPorto) cPorto.style.display = sub === 'porto' ? 'block' : 'none';
         if (sub === 'pasar') loadPasarView();
         else loadAsetView();
+        if (changed && currentTab === 'pasar_porto') playUiEntrance(sub === 'pasar' ? cPasar : cPorto, 140, 0);
     }
 
     const btnSubPasar = document.getElementById('subtab-btn-pasar');
@@ -147,8 +194,10 @@
 
     // Keberadaan object bridge saja tidak membuktikan Android.
     let scopeLabel = 'Bridge tersedia · identitas host belum terverifikasi';
+    let nativeCalendarEnabled = false;
     try {
         const platform = bridge.getPlatformInfo && JSON.parse(bridge.getPlatformInfo());
+        nativeCalendarEnabled = platform?.nativeCalendar === true;
         if (platform && platform.nativeHost === true) scopeLabel = 'Android · pasar game';
         else if (platform) scopeLabel = platform.label || 'Host pengujian · bukan Android';
     } catch (error) { console.warn('Identitas host belum dapat dibaca'); }
@@ -183,6 +232,9 @@
         }
 
         if (!views[tab]) return;
+        const changedTab = currentTab !== tab;
+        if (tab !== 'beranda') homeLevelPending = false;
+        if (changedTab) stopUiMotion();
         if (flowPanel) closeFlow();
         const main = document.querySelector('.app-scroll');
         scrollPositions[currentTab] = main.scrollTop;
@@ -212,12 +264,74 @@
         if (tab === 'riset') loadRisetView();
         if (tab === 'beranda') { refreshSnapshot(); loadHomeMarket(); }
         main.scrollTop = scrollPositions[tab] || 0;
+        if (changedTab && tab !== 'beranda') playUiEntrance(views[tab], 140, 0);
     }
 
     // 4. Data Refreshers & Realtime Sync System
     let preferenceRunId = null;
     let lastKnownLevel = null;
     let lastKnownAchievements = null;
+    let homeLevelPending = false;
+    let homeMotionNeedsBaseline = true;
+    let uiVisibilityVersion = 0;
+    let uiAnimations = [];
+    const systemReducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+    systemReducedMotion.addEventListener('change', stopUiMotion);
+
+    function stopUiMotion() {
+        uiAnimations.forEach(animation => animation.cancel());
+        uiAnimations = [];
+    }
+
+    function playUiMotion(element, keyframes, duration) {
+        if (!element?.isConnected || !element.animate || document.hidden || systemReducedMotion.matches
+                || document.documentElement.matches('.reduced-motion, .power-save')) return;
+        uiAnimations = uiAnimations.filter(animation => {
+            if (!animation.effect?.target?.isConnected || animation.effect.target === element) {
+                animation.cancel();
+                return false;
+            }
+            return animation.playState === 'running';
+        });
+        uiAnimations.push(element.animate(keyframes, { duration, easing: 'cubic-bezier(.18,.72,.2,1)' }));
+    }
+
+    function playUiEntrance(element, duration = 180, distance = 7) {
+        playUiMotion(element, [
+            { opacity: .65, transform: distance ? `translateY(${distance}px)` : 'none' },
+            { opacity: 1, transform: 'none' }
+        ], duration);
+    }
+
+    function playUiAccent(element, tone = '--positive', duration = 260) {
+        playUiMotion(element, [
+            { outline: `2px solid var(${tone})`, outlineOffset: '-2px' },
+            { outline: '2px solid transparent', outlineOffset: '-2px' }
+        ], duration);
+    }
+
+    function highlightOrderStatus(row, status) {
+        const tone = { OPEN: '--warning', FILLED: '--positive', CANCELLED: '--negative' }[status];
+        if (tone) playUiAccent(row, tone);
+    }
+
+    // ponytail: synchronous bridge calls yield one paint for pending feedback; domain and bridge stay shared.
+    const paintPendingState = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+
+    function showHomeLevelCelebration() {
+        if (!homeLevelPending || flowPanel || orderModal.classList.contains('active')
+                || currentTab !== 'beranda' || nativeCalendarVisible || document.hidden) return;
+        homeLevelPending = false;
+        playUiMotion(document.getElementById('home-level-celebration'), [
+            { opacity: 0 }, { opacity: 1, offset: .24 }, { opacity: 0 }
+        ], 650);
+        playUiMotion(document.getElementById('header-level-chip'), [
+            { transform: 'none' }, { transform: 'translateY(-3px) scale(1.05)', offset: .3 }, { transform: 'none' }
+        ], 430);
+        playUiMotion(document.querySelector('#home-xp-track > span'), [
+            { transform: 'scaleX(.15)' }, { transform: 'scaleX(1)' }
+        ], 230);
+    }
     let activeDetailStock = null;
     let anchorGameTimestamp = 0;
     let anchorPerfNow = performance.now();
@@ -231,6 +345,43 @@
     let clockChasePerf = 0;
     let clockChaseFrame = 0;
     let lastSnapshotCacheAt = -Infinity;
+    let startupPending = true;
+    let snapshotIsPresentationOnly = false;
+    let cachedPresentationProfile = null;
+
+    function showStartupState(failed = false) {
+        let status = document.getElementById('startup-state');
+        if (!status) {
+            status = node('section', 'notice'); status.id = 'startup-state';
+            status.setAttribute('role', 'status'); status.style.cssText = 'margin:0 0 16px;line-height:1.5';
+            document.querySelector('main').prepend(status);
+        }
+        status.replaceChildren(node('strong', '', failed ? 'Perubahan belum dimuat.' : 'Memuat perubahan…'));
+        if (failed) {
+            if (latestSnapshot) status.append(node('div', '', 'Menampilkan data terakhir.'));
+            const retry = node('button', 'btn-secondary', 'Coba lagi');
+            retry.style.cssText = 'margin-top:8px;min-height:48px';
+            retry.onclick = () => requestClockSync(!document.hidden).then(() => {
+                if (!flowPanel) switchTab(currentTab);
+            }).catch(() => {});
+            status.append(retry);
+        } else if (snapshotIsPresentationOnly && latestSnapshot?.clock) {
+            status.append(node('div', '', `Data terakhir · ${document.getElementById('home-date')?.textContent || gameDateKey(latestSnapshot.clock.timestamp)} ${latestSnapshot.clock.time}`));
+        }
+        status.dataset.state = failed ? 'failed' : 'pending';
+        if (failed) playUiAccent(status, '--warning');
+    }
+
+    function cachePresentationSnapshot(snap) {
+        if (performance.now() - lastSnapshotCacheAt < 30000 || !snap.runId || !snap.saveMetadata?.primaryExists) return;
+        try {
+            localStorage.setItem('game_last_snapshot', JSON.stringify({format:1, runId:snap.runId,
+                gameMode:snap.gameMode, rulesVersion:snap.rulesVersion, gameTimestamp:snap.clock.timestamp,
+                committedAt:snap.saveMetadata.primaryLastModified, snapshot:snap,
+                profile:preferenceRunId === snap.runId ? cachedPresentationProfile : null}));
+            lastSnapshotCacheAt = performance.now();
+        } catch (unavailableCache) { /* Presentation cache is optional; domain save owns progress. */ }
+    }
 
     let recoveryOfferVisible = false;
     let recoveryOfferRejected = false;
@@ -241,6 +392,7 @@
             if (!result.offerAvailable || !result.offer) return;
             recoveryOfferVisible = true;
             const panel = showFlow('Pemulihan save diperlukan', true);
+            playUiEntrance(panel, 180, 0);
             const when = new Date(result.offer.backupLastModified).toLocaleString('id-ID');
             flowText(panel, 'Save utama rusak', `Cadangan terakhir: ${when}. Pemulihan dapat menghilangkan progres setelah waktu tersebut.`);
             const status = node('p'); status.setAttribute('role', 'alert'); panel.append(status);
@@ -250,7 +402,7 @@
                     if (!restored.success) throw new Error(restored.message || restored.error || 'Pemulihan gagal');
                     recoveryOfferVisible = false; closeFlow(true);
                     requestClockSync(true).catch(() => {});
-                } catch (error) { status.textContent = error.message; }
+                } catch (error) { status.textContent = error.message; playUiAccent(status, '--negative'); }
             });
             flowButton(panel, 'Jangan pulihkan', () => {
                 try {
@@ -270,6 +422,7 @@
         clockChasePerf = performance.now();
         clockSyncRunning = true;
         clockSyncBlocked = true;
+        if (startupPending) showStartupState();
         if (clockDisplay) clockDisplay.setAttribute('aria-busy', 'true');
         cancelAnimationFrame(clockChaseFrame);
         const draw = () => {
@@ -278,7 +431,7 @@
         };
         draw();
         clockSyncPromise = new Promise((resolve, reject) => {
-            function finish(error, snap) {
+            function finish(error, snap, snapshotCommitted = false) {
                 const displayedTimestamp = presentedGameTimestamp();
                 clockSyncRunning = false;
                 cancelAnimationFrame(clockChaseFrame);
@@ -287,15 +440,17 @@
                     anchorGameTimestamp = displayedTimestamp || anchorGameTimestamp;
                     anchorPerfNow = performance.now();
                     anchorRate = 0;
-                    window.showNativeSaveFailure?.();
+                    if (startupPending) showStartupState(true);
+                    else window.showNativeSaveFailure?.();
                     showPendingBackupRecovery();
                     reject(error);
                     return;
                 }
                 clockSyncBlocked = false;
+                window.clearNativeSaveFailure?.();
                 if (snap) {
                     const domainTimestamp = Number(snap.clock?.timestamp) || clockChaseTo;
-                    anchorGameTimestamp = clockRunId === snap.runId ? Math.max(domainTimestamp, displayedTimestamp) : domainTimestamp;
+                    anchorGameTimestamp = !snapshotIsPresentationOnly && clockRunId === snap.runId ? Math.max(domainTimestamp, displayedTimestamp) : domainTimestamp;
                     anchorPerfNow = performance.now();
                     anchorRate = Number(snap.clock?.rate) || 48;
                     if (isUserScrolling) {
@@ -303,14 +458,19 @@
                     } else {
                         refreshSnapshot(snap);
                     }
-                    if (performance.now() - lastSnapshotCacheAt >= 30000) {
-                        try {
-                            localStorage.setItem('game_last_snapshot', JSON.stringify(snap));
-                            lastSnapshotCacheAt = performance.now();
-                        } catch (unavailableCache) { /* Cached presentation is optional; domain save owns progress. */ }
-                    }
+                    if (snapshotCommitted) cachePresentationSnapshot(snap);
                 }
+                const firstSuccessfulSync = startupPending;
+                startupPending = false;
+                document.getElementById('startup-state')?.remove();
+                if (firstSuccessfulSync && snap && latestSnapshot === snap && !snap.recoveryRequired && !snap.financialWritesBlocked
+                        && currentTab === 'beranda' && !flowPanel && !snapshotIsPresentationOnly) {
+                    playUiAccent(document.getElementById('home-date'));
+                }
+                refreshNotificationSettingsView?.();
+                openPendingNotificationDestination();
                 resolve(snap);
+                if (firstSuccessfulSync) checkAndShowAbsenceReport();
             }
             function poll() {
                 try {
@@ -328,7 +488,9 @@
                     }
                     if (state.success === false || state.status !== 'COMPLETED')
                         throw new Error(state.message || 'Progres belum dapat diselaraskan.');
-                    finish(null, state.snapshot);
+                    if (!state.snapshot || typeof state.snapshot !== 'object')
+                        throw new Error('Snapshot permainan belum tersedia.');
+                    finish(null, state.snapshot, state.snapshotCommitted === true);
                 } catch (error) { finish(error); }
             }
             try { bridge.beginClockSync(foreground); poll(); }
@@ -352,6 +514,8 @@
         return new Date(Number(timestamp) + 7 * 3600000).toISOString().slice(0, 10);
     }
 
+    let flowingCalendarDay = null;
+    let flowingCalendarLabel = '';
     function renderFlowingClock() {
         if ((!anchorGameTimestamp && !clockChaseTo) || document.hidden) return;
         const currentSimMs = presentedGameTimestamp();
@@ -369,117 +533,81 @@
         if (currentSimMs > 0) {
             const dateEl = document.getElementById('home-date');
             const base = Number(latestSnapshot?.clock?.timestamp) || currentSimMs;
-            const daysAdvanced = Math.floor((currentSimMs + 7*3600000) / 86400000) - Math.floor((base + 7*3600000) / 86400000);
+            const calendarDay = Math.floor((currentSimMs + 7*3600000) / 86400000);
+            const daysAdvanced = calendarDay - Math.floor((base + 7*3600000) / 86400000);
             const day = Number(latestSnapshot?.career?.days);
-            const calendar = new Date(currentSimMs).toLocaleDateString('id-ID', {timeZone:'Asia/Jakarta', day:'2-digit', month:'long', year:'numeric'});
-            const dateText = (Number.isFinite(day) ? 'Hari ' + (day + daysAdvanced) + ' · ' : '') + calendar;
+            if (flowingCalendarDay !== calendarDay) {
+                flowingCalendarLabel = new Date(currentSimMs).toLocaleDateString('id-ID', {timeZone:'Asia/Jakarta', day:'2-digit', month:'long', year:'numeric'});
+                flowingCalendarDay = calendarDay;
+            }
+            const dateText = (Number.isFinite(day) ? 'Hari ' + (day + daysAdvanced) + ' · ' : '') + flowingCalendarLabel;
             if (dateEl && dateEl.textContent !== dateText) dateEl.textContent = dateText;
         }
 
         // A08: Pintasan waktu dinonaktifkan sesuai keputusan dunia bursa berjalan otomatis 48x
         const btnSkip = document.getElementById('btn-skip-break');
-        if (btnSkip) {
+        if (btnSkip && btnSkip.style.display !== 'none') {
             btnSkip.style.display = 'none';
         }
     }
 
     // =========================================================================
-    // TYCOON CHILL LOUNGE AMBIENT BGM (Procedural Web Audio API Synthesizer)
-    // =========================================================================
-    let audioCtx = null;
+    let bgmAudio = null;
     let bgmPlaying = false;
-    let bgmMasterGain = null;
-    let bgmTimer = null;
+    let bgmChanging = false;
 
-    function initAudioContext() {
-        if (!audioCtx) {
-            const AudioContext = window.AudioContext || window.webkitAudioContext;
-            if (AudioContext) {
-                audioCtx = new AudioContext();
-                bgmMasterGain = audioCtx.createGain();
-                bgmMasterGain.gain.value = 0.22; // Volume latar belakang santai
-                bgmMasterGain.connect(audioCtx.destination);
+    function showBgmState() {
+        const button = document.getElementById('btn-toggle-bgm');
+        if (!button) return;
+        button.textContent = bgmPlaying ? '🎵 Musik: ON' : '🎵 Musik';
+        button.style.borderColor = bgmPlaying ? 'var(--positive)' : 'var(--border)';
+        button.style.color = bgmPlaying ? 'var(--positive)' : '';
+        button.disabled = bgmChanging;
+        button.setAttribute('aria-pressed', String(bgmPlaying));
+    }
+
+    async function toggleBgm() {
+        if (bgmChanging) return;
+        bgmChanging = true;
+        showBgmState();
+        try {
+            if (!bgmAudio) {
+                bgmAudio = document.createElement('audio');
+                bgmAudio.src = 'audio/lounge.m4a';
+                bgmAudio.loop = true;
+                bgmAudio.volume = 0.45;
+                bgmAudio.preload = 'none';
+                bgmAudio.hidden = true;
+                document.body.append(bgmAudio);
             }
-        }
-        if (audioCtx && audioCtx.state === 'suspended') {
-            audioCtx.resume();
-        }
-    }
-
-    // Akor Jazz/Lounge Santai (Cmaj9, Am9, Dm9, G13, Em7)
-    const loungeChords = [
-        [261.63, 329.63, 392.00, 493.88, 587.33], // Cmaj9
-        [220.00, 261.63, 329.63, 392.00, 493.88], // Am9
-        [293.66, 349.23, 440.00, 523.25, 659.25], // Dm9
-        [196.00, 246.94, 293.66, 349.23, 440.00, 659.25], // G13
-        [164.81, 246.94, 329.63, 392.00, 493.88]  // Em7
-    ];
-    let chordIndex = 0;
-
-    function playLoungeChord(notes) {
-        if (!audioCtx || !bgmPlaying) return;
-        const now = audioCtx.currentTime;
-        notes.forEach((freq, idx) => {
-            const osc = audioCtx.createOscillator();
-            const noteGain = audioCtx.createGain();
-            const filter = audioCtx.createBiquadFilter();
-
-            osc.type = idx === 0 ? 'sine' : 'triangle';
-            osc.frequency.setValueAtTime(freq, now);
-
-            filter.type = 'lowpass';
-            filter.frequency.setValueAtTime(750 + idx * 70, now);
-
-            noteGain.gain.setValueAtTime(0.0001, now);
-            noteGain.gain.exponentialRampToValueAtTime(0.07 / notes.length, now + 0.18 + idx * 0.05);
-            noteGain.gain.exponentialRampToValueAtTime(0.0001, now + 3.8);
-
-            osc.connect(filter);
-            filter.connect(noteGain);
-            noteGain.connect(bgmMasterGain);
-
-            osc.start(now + idx * 0.05);
-            osc.stop(now + 4.0);
-        });
-    }
-
-    function toggleBgm() {
-        initAudioContext();
-        if (bgmTimer) {
-            clearTimeout(bgmTimer);
-            bgmTimer = null;
-        }
-        bgmPlaying = !bgmPlaying;
-        const btn = document.getElementById('btn-toggle-bgm');
-        if (bgmPlaying) {
-            if (btn) {
-                btn.innerHTML = '🎵 Musik: ON';
-                btn.style.borderColor = 'var(--positive)';
-                btn.style.color = 'var(--positive)';
+            if (bgmPlaying) {
+                bgmAudio.pause();
+                bgmPlaying = false;
+                showGameToast('info', 'Musik Disenyapkan', 'Backsound dijeda.');
+            } else {
+                await bgmAudio.play();
+                bgmPlaying = true;
+                showGameToast('success', 'Backsound Aktif', 'Musik santai bursa diputar di latar belakang.');
             }
-            showGameToast('success', 'Backsound Aktif', 'Musik santai bursa diputar di latar belakang.');
-            const loop = () => {
-                if (!bgmPlaying) return;
-                playLoungeChord(loungeChords[chordIndex % loungeChords.length]);
-                chordIndex++;
-                bgmTimer = setTimeout(loop, 3600);
-            };
-            loop();
-        } else {
-            if (btn) {
-                btn.innerHTML = '🎵 Musik';
-                btn.style.borderColor = 'var(--border)';
-                btn.style.color = '';
-            }
-            showGameToast('info', 'Musik Disenyapkan', 'Backsound dijeda.');
-            if (bgmTimer) clearTimeout(bgmTimer);
+        } catch (error) {
+            bgmPlaying = false;
+            bgmAudio?.pause();
+            console.warn('Musik belum dapat diputar', error);
+        } finally {
+            bgmChanging = false;
+            showBgmState();
         }
     }
-
-    const btnBgmEl = document.getElementById('btn-toggle-bgm');
-    if (btnBgmEl) {
-        btnBgmEl.onclick = () => toggleBgm();
-    }
+    document.getElementById('btn-toggle-bgm')?.addEventListener('click', toggleBgm);
+    document.addEventListener('visibilitychange', async () => {
+        if (!bgmAudio) return;
+        if (document.hidden) bgmAudio.pause();
+        else if (bgmPlaying) {
+            try { await bgmAudio.play(); }
+            catch (error) { bgmPlaying = false; showBgmState(); }
+        }
+    });
+    window.addEventListener('pagehide', () => bgmAudio?.pause());
 
     let newsRealHighWater = 0;
     let newsRealPerfAnchor = performance.now();
@@ -545,6 +673,7 @@
     }
     function openNewsDetail(news, returnTo = null) {
         const detail = showFlow('Kabar & Dampak Pasar');
+        playUiEntrance(detail, 160, 0);
         if (returnTo) {
             detail.newsReturn = returnTo;
         }
@@ -567,7 +696,9 @@
 
     let cachedClaimSponsorBtn = null;
     let cachedQaSponsor = null;
+    let sponsorClaimPending = false;
     function updateSponsorCountdown() {
+        if (sponsorClaimPending) return;
         if (!cachedClaimSponsorBtn) cachedClaimSponsorBtn = document.getElementById('btn-claim-sponsor');
         if (!cachedQaSponsor) cachedQaSponsor = document.getElementById('btn-qa-sponsor');
         const claimSponsorBtn = cachedClaimSponsorBtn;
@@ -634,7 +765,7 @@
     function processToastQueue() {
         const container = document.getElementById('toast-container');
         if (!container || toastQueue.length === 0) return;
-        while (container.children.length < 3 && toastQueue.length > 0) {
+        while (container.children.length < 1 && toastQueue.length > 0) {
             // Priority queue: critical messages (error/alert) take precedence over info/success
             let idx = toastQueue.findIndex(t => t.isCritical);
             if (idx === -1) idx = 0;
@@ -667,9 +798,9 @@
         container.appendChild(toast);
         requestAnimationFrame(() => toast.classList.add('visible'));
 
-        // Non-critical toasts auto-dismiss after 3200ms. Critical toasts stay until dismissed by player!
+        // Non-critical toasts auto-dismiss after 2600ms. Critical toasts stay until dismissed by player!
         if (!isIncomingCritical) {
-            setTimeout(removeToast, 3200);
+            setTimeout(removeToast, 2600);
         }
     }
 
@@ -776,7 +907,7 @@
 
         const isIncomingCritical = type === 'error' || type === 'alert';
 
-        if (container.children.length >= 3) {
+        if (container.children.length >= 1) {
             // Priority eviction: evict oldest non-alert/non-error toast first
             let evictCandidate = null;
             for (let i = 0; i < container.children.length; i++) {
@@ -791,7 +922,7 @@
                 renderToast(type, title, message);
                 return;
             } else {
-                // All 3 slots currently contain critical (error/alert) messages!
+                // The active slot contains a critical message.
                 // Critical protection: NEVER evict an active critical toast!
                 // Queue the incoming toast in toastQueue so it is shown when one is dismissed
                 toastQueue.push({ type, title, message, isCritical: isIncomingCritical });
@@ -815,6 +946,7 @@
         document.documentElement.style.fontSize = ''; // Mengikuti skala teks sistem perangkat bawaan (A12)
         document.documentElement.classList.toggle('high-contrast', preferences.highContrast === true);
         document.documentElement.classList.toggle('reduced-motion', preferences.reducedMotion === true);
+        if (preferences.reducedMotion === true) stopUiMotion();
         const theme = String(preferences.theme || '').toUpperCase();
         const themeKey = Object.hasOwn(playerThemes, theme) ? theme : 'STOCKBIT_DARK';
         document.documentElement.dataset.theme = themeKey.toLowerCase().replace('_', '-');
@@ -826,9 +958,9 @@
         applyPlayerPreferences(result.preferences || preferences);
         return result;
     }
-    function refreshSnapshot(providedSnap) {
+    function refreshSnapshot(providedSnap, presentationOnly = false) {
         if (clockSyncRunning && !providedSnap) return;
-        if (providedSnap && latestSnapshot?.clock?.timestamp && providedSnap.clock?.timestamp) {
+        if (!snapshotIsPresentationOnly && providedSnap && latestSnapshot?.clock?.timestamp && providedSnap.clock?.timestamp) {
             if (Number(providedSnap.clock.timestamp) < Number(latestSnapshot.clock.timestamp) && providedSnap.runId === latestSnapshot.runId) {
                 return; // Stale snapshot rejection: snapshot lama tidak boleh menimpa yang baru
             }
@@ -839,11 +971,19 @@
             if (snap.success === false || snap.error) throw new Error(snap.message || snap.error || 'Progres tidak dapat dimuat');
             pendingSnapshot = null;
             document.getElementById('snapshot-status')?.remove();
+            const wasPresentationOnly = snapshotIsPresentationOnly;
+            snapshotIsPresentationOnly = presentationOnly;
             latestSnapshot = snap;
-            updateMarginCallNotice(snap.marginCall);
-            if (snap.runId && preferenceRunId !== snap.runId && bridge.getPlayerProfile) {
-                const profile=JSON.parse(bridge.getPlayerProfile());
-                if (profile.success !== false && profile.preferences) { applyPlayerPreferences(profile.preferences); preferenceRunId=snap.runId; }
+            if (!presentationOnly) updateMarginCallNotice(snap.marginCall);
+            if (snap.runId && preferenceRunId !== snap.runId) {
+                const profile = (presentationOnly || clockSyncBlocked)
+                        ? cachedPresentationProfile
+                        : (bridge.getPlayerProfile ? JSON.parse(bridge.getPlayerProfile()) : null);
+                if (profile && profile.success !== false) {
+                    renderHeaderAvatar(profile);
+                    if (profile.preferences) applyPlayerPreferences(profile.preferences);
+                    if (!presentationOnly && !clockSyncBlocked) { preferenceRunId=snap.runId; cachedPresentationProfile=profile; }
+                }
             }
             document.getElementById('home-career-state').textContent = snap.career
                 ? `${snap.career.title} · Reputasi ${snap.career.reputation}/100`
@@ -873,14 +1013,20 @@
                     visibleNews.clear();
                     homeNewsSignature = '';
                     lastMacroCheckDate = null;
+                    lastKnownLevel = null;
+                    lastKnownAchievements = null;
+                    homeLevelPending = false;
+                    homeMotionNeedsBaseline = true;
+                    stopUiMotion();
+                    lastKnownSessionLabel = null;
                     bridgeReadCache.clear();
                 }
                 const displayedTimestamp = presentedGameTimestamp();
                 const domainTimestamp = Number(snap.clock.timestamp) || anchorGameTimestamp;
-                anchorGameTimestamp = sameRun && !snap.clock.isPaused ? Math.max(domainTimestamp, displayedTimestamp) : domainTimestamp;
+                anchorGameTimestamp = sameRun && !wasPresentationOnly && !snap.clock.isPaused ? Math.max(domainTimestamp, displayedTimestamp) : domainTimestamp;
                 clockRunId = snap.runId;
                 anchorPerfNow = presenterNow;
-                anchorRate = snap.clock.isPaused ? 0 : (Number.isFinite(Number(snap.clock.rate)) ? Number(snap.clock.rate) : 0);
+                anchorRate = presentationOnly || snap.clock.isPaused ? 0 : (Number.isFinite(Number(snap.clock.rate)) ? Number(snap.clock.rate) : 0);
                 if (clockDisplay) clockDisplay.textContent = snap.clock.time;
                 if (sessionLabel) sessionLabel.textContent = snap.clock.sessionLabel;
                 if (sessionDot) sessionDot.className = 'status-dot ' + (snap.clock.isTradingOpen ? 'open' : 'halt');
@@ -890,7 +1036,7 @@
                 lastKnownSessionLabel = snap.clock.sessionLabel;
                 renderFlowingClock();
             }
-            if (snap.offlineCatchupReport && snap.offlineCatchupReport.timestamp) {
+            if (!presentationOnly && snap.offlineCatchupReport && snap.offlineCatchupReport.timestamp) {
                 const catchupTs = snap.offlineCatchupReport.timestamp;
                 const pnl = snap.offlineCatchupReport.pnl || 'Rp 0';
                 if (pnl !== 'Rp 0' && pnl !== 'Rp0') {
@@ -906,7 +1052,7 @@
             }
             if (snap.personalAccount) {
                 const activeAccount = snap.tradingAccounts?.find(account => account.id === currentAccount?.id);
-                currentAccount = activeAccount && activeAccount.id !== snap.personalAccount.id ? activeAccount : snap.personalAccount;
+                currentAccount = activeAccount || { ...snap.personalAccount, type: 'PERSONAL' };
                 const idrCash = snap.personalAccount.cash.IDR;
                 document.getElementById('home-net-worth').textContent = snap.personalAccount.netWorth || idrCash.total;
                 document.getElementById('home-total-cash').textContent = idrCash.total;
@@ -926,7 +1072,7 @@
             }
 
             // SINTESA MODUL 5: Status Siklus Makroekonomi (hanya diperiksa bila tanggal berubah / belum terisi)
-            if (bridge.getMacroAndSynthesisState && (lastMacroCheckDate !== snap.clock?.date || !document.getElementById('macro-badge')?.textContent)) {
+            if (!presentationOnly && bridge.getMacroAndSynthesisState && (lastMacroCheckDate !== snap.clock?.date || !document.getElementById('macro-badge')?.textContent)) {
                 try {
                     const macro = JSON.parse(bridge.getMacroAndSynthesisState());
                     lastMacroCheckDate = snap.clock?.date;
@@ -953,6 +1099,11 @@
             }
 
             if (snap.playerProgress) {
+                const level = Number(snap.playerProgress.level);
+                const freshProgress = !presentationOnly && !clockSyncBlocked && !snap.financialWritesBlocked;
+                const levelIncreased = freshProgress && lastKnownLevel !== null && level > lastKnownLevel;
+                const homeProgressChanged = freshProgress && !homeMotionNeedsBaseline && !wasPresentationOnly
+                    && !document.hidden && currentTab === 'beranda' && !nativeCalendarVisible;
                 const lvlEl = document.getElementById('header-level-val');
                 const xpEl = document.getElementById('header-xp-val');
                 if (lvlEl) lvlEl.textContent = `Lv. ${snap.playerProgress.level}`;
@@ -960,22 +1111,33 @@
                 const pct = Math.max(0, Math.min(100, 100 * snap.playerProgress.xpInCurrentLevel / (snap.playerProgress.levelSpanXp || 1)));
                 const track = document.getElementById('home-xp-track');
                 if (track && track.firstElementChild) {
+                    const priorPct = Number(track.getAttribute('aria-valuenow'));
                     track.firstElementChild.style.width = `${pct}%`;
                     track.setAttribute('aria-valuenow', pct);
+                    if (homeProgressChanged && !flowPanel && !levelIncreased && priorPct >= 0 && pct > priorPct) {
+                        playUiMotion(track.firstElementChild, [
+                            { transform: `scaleX(${priorPct / pct})` }, { transform: 'scaleX(1)' }
+                        ], 230);
+                    }
                 }
                 const achCountEl = document.getElementById('home-achievement-count');
                 if (achCountEl) achCountEl.textContent = `${snap.playerProgress.achievementsUnlocked}/${snap.playerProgress.totalAchievements} pencapaian diraih`;
 
-                // Notifikasi perayaan progres jika naik level / unlock badge
-                if (lastKnownLevel !== null && snap.playerProgress.level > lastKnownLevel) {
-                    showGameToast('achievement', 'Level Naik!', `Selamat! Kamu telah mencapai Level ${snap.playerProgress.level}`);
+                if (freshProgress) {
+                    if (levelIncreased) {
+                        showGameToast('achievement', 'Level Naik!', `Selamat! Kamu telah mencapai Level ${level}`);
+                        if (homeProgressChanged) {
+                            homeLevelPending = true;
+                            showHomeLevelCelebration();
+                        }
+                    }
+                    if (lastKnownAchievements !== null && snap.playerProgress.achievementsUnlocked > lastKnownAchievements) {
+                        showGameToast('achievement', 'Pencapaian Terbuka!', `Badge baru diraih! (${snap.playerProgress.achievementsUnlocked}/${snap.playerProgress.totalAchievements})`);
+                    }
+                    lastKnownLevel = Number.isFinite(level) ? level : null;
+                    lastKnownAchievements = snap.playerProgress.achievementsUnlocked;
+                    homeMotionNeedsBaseline = document.hidden;
                 }
-                lastKnownLevel = snap.playerProgress.level;
-
-                if (lastKnownAchievements !== null && snap.playerProgress.achievementsUnlocked > lastKnownAchievements) {
-                    showGameToast('achievement', 'Pencapaian Terbuka!', `Badge baru diraih! (${snap.playerProgress.achievementsUnlocked}/${snap.playerProgress.totalAchievements})`);
-                }
-                lastKnownAchievements = snap.playerProgress.achievementsUnlocked;
             }
 
             if (snap.career) {
@@ -988,16 +1150,25 @@
             if (accNameEl) {
                 accNameEl.textContent = currentAccount ? (currentAccount.type === 'CLIENT' ? 'Klien: ' + currentAccount.name : (currentAccount.name || 'Pribadi')) : 'Pribadi';
             }
+            if (presentationOnly) return;
 
             // Live Sync ke sub-layar yang sedang aktif
-            const needMarketQuotes = currentTab === 'beranda' || currentTab === 'pasar' || (currentTab === 'pasar_porto' && currentPasarPortoSubtab === 'pasar');
-            const sharedInstruments = (needMarketQuotes || activeDetailStock || (orderModal && orderModal.classList.contains('active'))) && bridge.getInstruments
-                ? JSON.parse(bridge.getInstruments('', '', null, true))
+            const ticketVisible = orderModal?.classList.contains('active');
+            const baseViewVisible = !flowPanel && !ticketVisible && !nativeCalendarVisible;
+            const needMarketQuotes = baseViewVisible && (currentTab === 'beranda' || currentTab === 'pasar' || (currentTab === 'pasar_porto' && currentPasarPortoSubtab === 'pasar'));
+            const focusedQuote = ticketVisible ? selectedInstrument : activeDetailStock;
+            const sharedInstruments = (needMarketQuotes || focusedQuote) && bridge.getInstruments
+                ? safeJsonParse(bridge.getInstruments(needMarketQuotes ? '' : focusedQuote.ticker,
+                    needMarketQuotes ? '' : focusedQuote.exchange, null, true), null)
                 : null;
 
-            if (currentTab === 'aset' || (currentTab === 'pasar_porto' && currentPasarPortoSubtab === 'porto')) syncPortfolioLive();
+            if (baseViewVisible && (currentTab === 'aset' || (currentTab === 'pasar_porto' && currentPasarPortoSubtab === 'porto'))) syncPortfolioLive();
             if (needMarketQuotes) updateMarketQuotes(sharedInstruments);
-            if (currentTab === 'firma') syncBusinessLive();
+            if (baseViewVisible && currentTab === 'firma') syncBusinessLive();
+            if (flowPanel?.dataset.companyDetailId) {
+                const company = snap.companySummaries?.find(item => item.id === flowPanel.dataset.companyDetailId);
+                if (company) updateCompanySummary(flowPanel, company);
+            }
             const calendarContent = document.getElementById('keuangan-subtab-content');
             if (currentTab === 'keuangan' && currentKeuanganSubtab === 'kalender' && snap.clock && calendarContent
                     && calendarContent.dataset.calendarDate !== gameDateKey(snap.clock.timestamp)) {
@@ -1005,7 +1176,7 @@
                 renderKeuanganKalender(calendarContent);
             }
             if (activeReceiptRequestId) updateReceiptLive(activeReceiptRequestId);
-            if (activeDetailStock) updateInstrumentDetailLive(activeDetailStock.id, sharedInstruments);
+            if (activeDetailStock && !ticketVisible) updateInstrumentDetailLive(activeDetailStock.id, sharedInstruments);
             if (orderModal && orderModal.classList.contains('active') && selectedInstrument && sharedInstruments) {
                 const freshStock = sharedInstruments.find(s => s.id === selectedInstrument.id);
                 if (freshStock) {
@@ -1017,7 +1188,7 @@
                 }
             }
 
-            if (currentTab === 'beranda') {
+            if (baseViewVisible && currentTab === 'beranda') {
                 if (bridge.getInvestorArchetype) {
                     try {
                         const arch = JSON.parse(bridge.getInvestorArchetype());
@@ -1218,6 +1389,7 @@
     }
 
     function openPositionDetailModal(instrumentId) {
+        if (deferViewRead(openPositionDetailModal, ...arguments)) return;
         if (!currentAccount || !bridge.getPortfolio) return;
         try {
             const portfolio = JSON.parse(bridge.getPortfolio(currentAccount.id));
@@ -1265,6 +1437,7 @@
                 };
                 openOrderTicket(stock, null);
             });
+            playUiEntrance(panel);
         } catch(e) {
             console.warn('Gagal membuka detail posisi:', e);
         }
@@ -1433,10 +1606,8 @@
 
     function syncBusinessLive() {
         if (currentTab !== 'firma') return;
-        if (!bridge.getCompanies) return;
         try {
-            const compRes = JSON.parse(bridge.getCompanies());
-            const comps = compRes.companies || [];
+            const comps = latestSnapshot?.companySummaries || [];
             comps.forEach(c => {
                 const cCard = document.querySelector(`[data-company-id="${c.id}"]`);
                 if (!cCard) return;
@@ -1446,6 +1617,8 @@
                     const strong = r.querySelector('strong');
                     if (!label || !strong) return;
                     if (label === 'Saldo kas perusahaan' || label === 'Kas operasional') strong.textContent = formatMoney(c.cash);
+                    if (label === 'Arus kas bersih · hari terakhir') strong.textContent = companyCashflowLabel(c.latestOperations) || 'Belum ada laporan';
+                    if (label === 'Data usaha') strong.textContent = companyDataDate() || '––';
                     if (label === 'Perkiraan laba bersih') {
                         strong.textContent = c.dailyNetProfit == null ? 'Belum tersedia' : `${Number(c.dailyNetProfit) >= 0 ? '+' : ''}${formatMoney(c.dailyNetProfit)} / hari`;
                         strong.className = c.dailyNetProfit == null ? '' : Number(c.dailyNetProfit) >= 0 ? 'positive' : 'negative';
@@ -1548,6 +1721,7 @@
                     if (strong.textContent !== statusLabel) {
                         strong.textContent = statusLabel;
                         strong.setAttribute('data-status', statusObj.status);
+                        highlightOrderStatus(r, statusObj.status);
                         if (statusObj.status === 'FILLED') {
                             showGameToast('success', 'Order Terisi Penuh!', `${statusObj.instrumentId}: ${statusObj.filledQuantity} saham telah terisi`, 'RECEIPT_FILL:' + reqId + ':' + statusObj.filledQuantity);
                         } else if (statusObj.status === 'PENDING_TRIGGER') {
@@ -1797,7 +1971,8 @@
             }
         }
         try {
-            const stocks = providedStocks || (bridge.getInstruments ? JSON.parse(bridge.getInstruments('', '', null, true)) : []);
+            const stocks = providedStocks || (bridge.getInstruments
+                ? JSON.parse(bridge.getInstruments(stockId.slice(stockId.indexOf(':') + 1), stockId.split(':')[0], null, true)) : []);
             const fresh = stocks.find(s => s.id === stockId);
             if (!fresh) return;
             if (activeDetailStock?.id === stockId) Object.assign(activeDetailStock, fresh);
@@ -1807,9 +1982,11 @@
                 const oldVal = parseCleanPrice(metricHero.textContent);
                 const newVal = parseCleanPrice(fresh.currentPriceRaw || fresh.currentPrice);
                 metricHero.textContent = fresh.currentPrice;
-                metricHero.classList.remove('price-flash-up', 'price-flash-down');
-                void metricHero.offsetWidth;
-                metricHero.classList.add(newVal >= oldVal ? 'price-flash-up' : 'price-flash-down');
+                if (newVal !== oldVal && !orderModal.classList.contains('active') && !nativeCalendarVisible) {
+                    playUiMotion(metricHero, [
+                        { color: newVal > oldVal ? 'var(--positive)' : 'var(--negative)' }, { color: 'var(--text)' }
+                    ], 280);
+                }
             }
 
             const pill = flowPanel.querySelector('.change-pill');
@@ -1823,7 +2000,7 @@
                 if (value && value.textContent !== text) value.textContent = text;
             }
 
-            const book = bridge.getOrderBook ? JSON.parse(bridge.getOrderBook(stockId)) : null;
+            const book = bridge.getOrderBook ? safeJsonParse(bridge.getOrderBook(stockId), null) : null;
             const isHalted = book && book.haltState && book.haltState !== 'NORMAL';
 
             // Refresh status pasar text in-place
@@ -1847,7 +2024,7 @@
             // Holdings update / clear if 0
             const holdingsCard = document.getElementById('detail-holdings-card');
             if (holdingsCard && currentAccount && bridge.getPortfolio) {
-                const port = JSON.parse(bridge.getPortfolio(currentAccount.id));
+                const port = safeJsonParse(bridge.getPortfolio(currentAccount.id), {});
                 const myPos = (port.positions || []).find(p => p.instrumentId === stockId);
                 const hSig = myPos ? `${myPos.quantity}:${myPos.marketValue}` : 'none';
                 if (holdingsCard._lastSig !== hSig) {
@@ -1918,6 +2095,7 @@
     }
 
     function loadPasarView() {
+        if (deferViewRead(loadPasarView)) return;
         try {
             if (latestSnapshot && latestSnapshot.clock) {
                 const c = latestSnapshot.clock;
@@ -2033,6 +2211,7 @@
     }
 
     function loadStocks() {
+        if (deferViewRead(loadStocks)) return;
         const query = document.getElementById('search-stock-input').value;
         const exchange = document.getElementById('filter-exchange-select').value;
         const sector = document.getElementById('filter-sector-select').value;
@@ -2301,6 +2480,8 @@
         const el = node('div', 'empty-state'); el.append(node('strong','',title),node('p','',detail)); parent.append(el);
     }
     function loadHomeMarket() {
+        if (currentTab !== 'beranda' || flowPanel || nativeCalendarVisible) return;
+        if (deferViewRead(loadHomeMarket)) return;
         const list = document.getElementById('home-market-list'); list.replaceChildren();
         try {
             const stocks = JSON.parse(bridge.getInstruments('', '', null, true));
@@ -2310,7 +2491,8 @@
         } catch (error) { emptyState(list,'Pantauan belum dimuat','Buka Pasar untuk mencoba kembali.'); }
     }
 
-    function loadAsetView() {
+    function loadAsetView(highlightAccount = false) {
+        if (deferViewRead(loadAsetView, highlightAccount)) return;
         refreshSnapshot();
         document.querySelectorAll('#portfolio-data-status, [data-portfolio-load-error]').forEach(el => el.remove());
         const posContainer = document.getElementById('portfolio-positions-list');
@@ -2358,10 +2540,11 @@
                     if (chosen) {
                         currentAccount = { id: chosen.id, name: chosen.name, type: chosen.type };
                         showGameToast('info', 'Akun Aktif Beralih', `Sekarang mengelola ${chosen.name} (${chosen.type === 'CLIENT' ? 'Akun Klien' : 'Akun Pribadi'}).`);
-                        loadAsetView();
+                        loadAsetView(true);
                     }
                 };
                 summary.appendChild(accSelect);
+                if (highlightAccount) accSelect.focus({ preventScroll: true });
             }
 
             let portfolio = null;
@@ -2378,7 +2561,10 @@
                 emptyState(posContainer, 'Portofolio belum dapat dimuat', 'Coba muat ulang; data ini berbeda dari keadaan tanpa posisi.');
             } else {
                 const title = node('div','section-heading'); title.append(node('h2','',portfolio.accountType === 'CLIENT' ? 'Akun klien' : 'Kekayaan saya'),node('span','live-badge',portfolio.accountType === 'CLIENT' ? 'Dana terpisah' : 'Pribadi')); summary.append(title);
-                metricCard(summary, 'NILAI BERSIH · IDR', portfolio.netWorth || (portfolio.accountType === 'PERSONAL' ? latestSnapshot.personalAccount.netWorth : 'Belum tersedia'),portfolio.accountName);
+                const accountValue = metricCard(summary, 'NILAI BERSIH · IDR', portfolio.netWorth || (portfolio.accountType === 'PERSONAL' ? latestSnapshot.personalAccount.netWorth : 'Belum tersedia'),portfolio.accountName);
+                if (highlightAccount && currentTab === 'pasar_porto' && currentPasarPortoSubtab === 'porto' && !flowPanel) {
+                    playUiAccent(accountValue);
+                }
                 const allocation = node('section','card'); allocation.append(node('h2','card-title','Komposisi Aset'));
                 flowText(allocation,'Kas Tunai',portfolio.cashValueIdr);
                 flowText(allocation,'Investasi Saham',portfolio.positionsValueIdr);
@@ -2405,7 +2591,8 @@
                 const wallets = node('section','card');
                 wallets.id = 'portfolio-wallets-card';
                 wallets.append(node('h2','card-title','Dompet IDR & USD'));
-                flowText(wallets, 'Total Kekayaan Bersih Konsolidasi', portfolio.netWorth || (latestSnapshot && latestSnapshot.personalAccount ? latestSnapshot.personalAccount.netWorth : 'Belum tersedia'));
+                const accLabel = currentAccount ? (currentAccount.type === 'CLIENT' ? `Akun Klien (${currentAccount.name})` : (currentAccount.name || 'Akun Pribadi')) : 'Akun Pribadi';
+                flowText(wallets, `Nilai Bersih ${accLabel}`, portfolio.netWorth || 'Belum tersedia');
                 for (const currency of ['IDR', 'USD']) {
                     const cash = portfolio.cash[currency];
                     flowText(wallets, `${currency} Total`, cash.total);
@@ -2465,6 +2652,9 @@
             };
             const catSection = categoryHost;
             const renderCategoryLanding = () => {
+                summary.style.display = '';
+                posContainer.style.display = '';
+                if (positionsSection) positionsSection.style.display = '';
                 activePortfolioCategory = null;
                 catSection.dataset.view = 'landing';
                 catSection.removeAttribute('data-category-id');
@@ -2498,7 +2688,18 @@
             const restoreCategoryScroll = () => {
                 document.querySelector('.app-scroll').scrollTop = scrollPositions.aset || 0;
             };
+            const createCategoryAccHero = () => {
+                const accHero = node('div', 'card');
+                accHero.style.cssText = 'padding:10px 14px; margin-bottom:12px; background:var(--surface); display:flex; justify-content:space-between; align-items:center;';
+                const accName = currentAccount ? (currentAccount.type === 'CLIENT' ? 'Klien: ' + currentAccount.name : (currentAccount.name || 'Pribadi')) : 'Pribadi';
+                const availCash = portfolio?.cash?.IDR?.available || 'Belum tersedia';
+                accHero.innerHTML = `<div><small style="color:var(--text-secondary); font-size:0.7rem;">Konteks Akun</small><strong style="display:block; font-size:0.9rem; color:var(--text);">${accName}</strong></div><div style="text-align:right;"><small style="color:var(--text-secondary); font-size:0.7rem;">Kas Tersedia</small><strong style="display:block; font-size:0.9rem; color:var(--gold);">${availCash}</strong></div>`;
+                return accHero;
+            };
             const renderSubcategoryPage = cat => {
+                summary.style.display = 'none';
+                posContainer.style.display = 'none';
+                if (positionsSection) positionsSection.style.display = 'none';
                 activePortfolioCategory = cat.id;
                 catSection.dataset.view = 'category';
                 catSection.dataset.categoryId = cat.id;
@@ -2509,6 +2710,7 @@
                         restoreCategoryScroll();
                         catSection.querySelector(`.category-launcher-item[data-category-id="${cat.id}"]`)?.focus({preventScroll:true});
                     }),
+                    createCategoryAccHero(),
                     node('h2', 'card-title', cat.title),
                     node('p', 'portfolio-category-description', cat.desc)
                 );
@@ -2530,6 +2732,9 @@
                 main.scrollTop = Math.min(main.scrollTop, catSection.offsetTop);
             };
             const renderCategoryPage = (cat, routes, subcategory = null) => {
+                summary.style.display = 'none';
+                posContainer.style.display = 'none';
+                if (positionsSection) positionsSection.style.display = 'none';
                 activePortfolioCategory = cat.id;
                 catSection.dataset.view = 'category';
                 catSection.dataset.categoryId = cat.id;
@@ -2549,6 +2754,7 @@
                 };
                 catSection.append(
                     addCategoryBack(categoryChildren[cat.id] ? `Kembali ke ${cat.title}` : 'Kembali ke Portofolio', onBack),
+                    createCategoryAccHero(),
                     node('h2', 'card-title', subcategory?.title || cat.title),
                     node('p', 'portfolio-category-description', subcategory?.desc || cat.desc)
                 );
@@ -2582,6 +2788,7 @@
         refreshSnapshot();
         if (latestSnapshot && latestSnapshot.recoveryRequired) return;
         const panel = showFlow('Order Aktif & Riwayat');
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Akun', currentAccount ? `${currentAccount.name} (${currentAccount.id})` : 'Belum tersedia');
         if (!bridge.getOrders || !currentAccount) { flowText(panel, 'Riwayat', 'Riwayat transaksi belum tersedia.'); return; }
         
@@ -2683,11 +2890,10 @@
 
     function loadFirmaView(activeSubtab) {
         if (['usaha', 'koleksi', 'dana'].includes(activeSubtab)) currentFirmaSubtab = activeSubtab;
-        if (clockSyncRunning) {
-            clockSyncPromise.then(() => { if (currentTab === 'firma') loadFirmaView(); }).catch(() => {});
-            return;
-        }
-        refreshSnapshot();
+        const waiting = deferViewRead(loadFirmaView, ...arguments);
+        if (waiting && currentFirmaSubtab !== 'usaha') return;
+        if (!waiting) refreshSnapshot();
+        const companies = latestSnapshot?.companySummaries;
         const view = views.firma;
         const overview = document.getElementById('career-overview');
         if (overview) {
@@ -2701,7 +2907,7 @@
             flowButton(links, 'Level & pencapaian', openAchievementsModal);
             flowButton(links, 'Profil Saya & Statistik Lengkap', () => openPlayerProfileModal());
             overview.append(links);
-            appendPrestigeSection(overview);
+            if (!waiting) appendPrestigeSection(overview);
         }
         let subnav = view.querySelector('.firma-subnav');
         let content = document.getElementById('firma-subtab-content');
@@ -2723,19 +2929,10 @@
 
         const btnUsaha = subnav.querySelector('#firma-subtab-usaha');
         const btnKoleksi = subnav.querySelector('#firma-subtab-koleksi');
-        const btnDana = subnav.querySelector('#firma-subtab-dana');
-        if (btnUsaha) {
-            btnUsaha.onclick = () => loadFirmaView('usaha');
-            if (bridge.getCompanies) {
-                try {
-                    const cData = JSON.parse(bridge.getCompanies() || '{}');
-                    const cList = Array.isArray(cData) ? cData : (cData.companies || []);
-                    btnUsaha.textContent = `🏢 Usaha (${cList.length})`;
-                } catch(e) {}
-            }
+        if (btnUsaha && Array.isArray(companies)) {
+            btnUsaha.textContent = `🏢 Usaha (${companies.length})`;
         }
-        if (btnKoleksi) {
-            btnKoleksi.onclick = () => loadFirmaView('koleksi');
+        if (btnKoleksi && !waiting) {
             if (bridge.getCollections) {
                 try {
                     const colData = JSON.parse(bridge.getCollections() || '{}');
@@ -2745,8 +2942,8 @@
                 } catch(e) {}
             }
         }
-        if (btnDana) btnDana.onclick = () => loadFirmaView('dana');
 
+        const previousSubtab = subnav.querySelector('.subtab-pill.active')?.dataset.firmaSubtab;
         subnav.querySelectorAll('.subtab-pill').forEach(btn => {
             const isTarget = btn.getAttribute('data-firma-subtab') === currentFirmaSubtab;
             btn.classList.toggle('active', isTarget);
@@ -2756,34 +2953,51 @@
         content.replaceChildren();
 
         if (currentFirmaSubtab === 'usaha') {
-            renderFirmaUsahaSection(content);
+            renderFirmaUsahaSection(content, companies, waiting);
         } else if (currentFirmaSubtab === 'koleksi') {
             renderCollectionsGallery(content, false);
         } else if (currentFirmaSubtab === 'dana') {
             renderFirmaDanaSection(content);
         }
+        if (currentTab === 'firma' && !flowPanel && previousSubtab && previousSubtab !== currentFirmaSubtab) {
+            playUiEntrance(content, 160);
+        }
     }
 
-    function renderFirmaUsahaSection(container) {
+    function companyCashflowLabel(report) {
+        return report ? `${Number(report.netCashflow) > 0 ? '+' : ''}${formatMoney(report.netCashflow)}` : null;
+    }
+
+    function companyDataDate() {
+        const clock = latestSnapshot?.clock;
+        return clock ? `${clock.date}, ${clock.time} WIB` : null;
+    }
+
+    function updateCompanySummary(panel, company) {
+        const values = {
+            cash: formatMoney(company.cash),
+            cashflow: companyCashflowLabel(company.latestOperations) || 'Belum ada laporan',
+            date: companyDataDate() || '––'
+        };
+        panel.querySelectorAll('[data-company-summary]').forEach(value => {
+            value.textContent = values[value.dataset.companySummary];
+        });
+    }
+
+    function renderFirmaUsahaSection(container, companies, waiting) {
         const compSection = document.createElement('section');
         compSection.className = 'card';
         const compTitle = document.createElement('h2');
         compTitle.className = 'card-title';
         compTitle.textContent = 'Perusahaan operasional & anak usaha';
         compSection.append(compTitle);
-        flowText(compSection, 'Kekayaan Terintegrasi', 'Ekuitas dan kas anak usaha otomatis terkonsolidasi ke kekayaan Anda.');
-
-        let companies = [];
-        if (bridge.getCompanies) {
-            try {
-                const compRes = JSON.parse(bridge.getCompanies());
-                companies = compRes.companies || [];
+        if (Array.isArray(companies)) {
                 const comps = companies;
                 if (comps.length === 0) {
                     const empty = node('div', 'empty-state');
                     empty.append(
                         node('strong', '', 'Belum memiliki perusahaan operasional'),
-                        node('p', '', 'Dirikan anak usaha untuk menghasilkan dividen harian dan mendiversifikasi aset bisnis. Modal awal mulai Rp 25 Juta.')
+                        node('p', '', 'Modal awal mulai Rp 25 juta.')
                     );
                     const createCta = node('button', 'btn-primary', '+ Dirikan Perusahaan Baru');
                     createCta.type = 'button';
@@ -2803,14 +3017,18 @@
                         cCard.className = 'card company-summary-card';
                         cCard.setAttribute('data-company-id', c.id);
 
+                        const sectorKey = (c.sector || c.sectorModel || '').toUpperCase();
                         const sectorLabelMap = {
                             'MANUFAKTUR': 'Manufaktur & Produksi',
                             'RITEL': 'Ritel & Distribusi',
-                            'JASA': 'Jasa & Konsultasi'
+                            'CONSUMER': 'Ritel & Konsumer',
+                            'JASA': 'Jasa & Konsultasi',
+                            'FINANCIAL': 'Keuangan & Finansial',
+                            'ENERGY': 'Energi & Sumber Daya',
+                            'TECHNOLOGY': 'Teknologi & Digital'
                         };
-                        const sectorIndo = sectorLabelMap[(c.sectorModel || c.sector || '').toUpperCase()] || c.sector || 'Usaha Operasional';
+                        const sectorIndo = sectorLabelMap[sectorKey] || c.sector || 'Usaha Operasional';
 
-                        const netProfit = c.dailyNetProfit == null ? NaN : Number(c.dailyNetProfit);
                         const meta = node('div', 'section-heading');
                         meta.append(
                             node('span', 'eyebrow', sectorIndo),
@@ -2819,9 +3037,8 @@
                         );
                         cCard.append(meta, node('h3', '', c.name));
                         flowText(cCard, 'Kas operasional', formatMoney(c.cash));
-                        const profitRow = flowText(cCard, 'Perkiraan laba bersih', Number.isFinite(netProfit) ? `${netProfit >= 0 ? '+' : ''}${formatMoney(netProfit)} / hari` : null);
-                        if (Number.isFinite(netProfit) && profitRow) profitRow.querySelector('strong').className = netProfit >= 0 ? 'positive' : 'negative';
-                        flowText(cCard, 'Staf & eksekutif', `${c.employeeCount == null ? '0 pegawai' : c.employeeCount + ' pegawai'} · CEO: ${c.ceoName || 'Belum ditunjuk'}`);
+                        flowText(cCard, 'Arus kas bersih · hari terakhir', companyCashflowLabel(c.latestOperations) || 'Belum ada laporan');
+                        flowText(cCard, 'Data usaha', companyDataDate());
 
                         const btnOpen = document.createElement('button');
                         btnOpen.className = 'btn-primary';
@@ -2833,11 +3050,28 @@
                         compSection.append(cCard);
                     });
                 }
-            } catch (err) {
-                flowText(compSection, 'Perusahaan gagal dimuat', err.message);
-            }
         }
-        renderHoldingSection(compSection, companies);
+        if (!waiting) renderHoldingSection(compSection, companies || []);
+        else {
+            const status = node('p', 'muted');
+            status.setAttribute('role', 'status');
+            const timer = setTimeout(() => {
+                if (compSection.isConnected && currentTab === 'firma') {
+                    status.textContent = 'Memperbarui hasil usaha…';
+                    compSection.append(status);
+                }
+            }, 450);
+            clockSyncPromise.then(() => clearTimeout(timer), error => {
+                clearTimeout(timer);
+                if (!compSection.isConnected || currentTab !== 'firma') return;
+                status.textContent = error.message || 'Hasil usaha belum dapat diperbarui.';
+                compSection.append(status);
+                flowButton(compSection, 'Coba lagi', () => {
+                    requestClockSync(!document.hidden).catch(() => {});
+                    loadFirmaView();
+                });
+            });
+        }
         container.append(compSection);
     }
 
@@ -2871,7 +3105,9 @@
     }
 
     function openHoldingCreationModal(companies) {
+        if (deferViewRead(openHoldingCreationModal, ...arguments)) return;
         const panel = showFlow('Bentuk Holding Perusahaan');
+        playUiEntrance(panel);
         flowText(panel, 'Empat sektor wajib', 'Pilih satu anak usaha yang telah berdiri untuk setiap sektor. Satu perusahaan tidak dapat mengisi dua sektor.');
         const name = document.createElement('input');
         name.className = 'input-field';
@@ -2901,7 +3137,7 @@
                 const subsidiaries = selectors.map(item => ({sector:item.sector,companyId:item.select.value}));
                 const result = JSON.parse(bridge.createHoldingCompany(JSON.stringify({holdingId:`HOLD-${Date.now()}`,holdingName:name.value.trim(),subsidiaries})));
                 if (result.success === false) throw new Error(result.message || 'Holding ditolak.');
-                flowText(panel,'Status','Holding terbentuk dan tersimpan.');
+                playUiAccent(flowText(panel,'Status','Holding terbentuk dan tersimpan.'));
                 loadFirmaView('usaha');
             } catch(error) { status.textContent = error.message; }
         });
@@ -2909,7 +3145,9 @@
     }
 
     function openHoldingTransferModal(holding) {
+        if (deferViewRead(openHoldingTransferModal, ...arguments)) return;
         const panel = showFlow('Transfer Modal Holding');
+        playUiEntrance(panel);
         flowText(panel,'Ketentuan','Pindahkan kas modal/dividen antar anak usaha. Cadangan payroll harian wajib tersisa.');
         const from = document.createElement('select'), to = document.createElement('select'), kind = document.createElement('select');
         [from,to].forEach(select => {
@@ -2925,22 +3163,43 @@
         amount.type='number'; amount.min='1'; amount.step='1'; amount.value='5000000'; amount.className='input-field'; amount.setAttribute('aria-label','Nominal IDR');
         panel.append(from,to,kind,amount);
         const status=node('p','notice','');
-        flowButton(panel,'Kirim Transfer Modal',() => {
+        const send = flowButton(panel,'Kirim Transfer Modal',async () => {
+            send.disabled = true;
             try {
+                if (clockSyncRunning) await clockSyncPromise;
                 if (!from.value || !to.value || from.value===to.value || Number(amount.value)<=0) throw new Error('Pilih dua anak usaha berbeda dan nominal positif.');
                 const result=JSON.parse(bridge.transferHoldingCapital(JSON.stringify({requestId:generateSafeId('HOLD-TRF'),holdingId:holding.holdingId,fromCompanyId:from.value,toCompanyId:to.value,amount:String(amount.value),transferType:kind.value})));
                 if (!result.success) throw new Error(result.message || 'Transfer holding ditolak.');
-                flowText(panel,'Receipt',`${result.transferType} ${result.amount} terselesaikan antar anak usaha tanpa pajak bursa.`);
+                const typeLabels = {
+                    'CAPITAL_INJECTION': 'Injeksi modal',
+                    'DIVIDEND': 'Dividen internal'
+                };
+                const transferHuman = typeLabels[result.transferType] || result.transferType || 'Transfer internal';
+                const receipt = flowText(panel,'Receipt',`${transferHuman} sebesar ${result.amount} terselesaikan antar anak usaha tanpa pajak bursa.`);
+                playUiAccent(receipt);
                 refreshSnapshot();
             } catch(error) { status.textContent=error.message; }
+            finally { send.disabled = false; }
         });
         panel.append(status);
     }
 
     function openCompanyDetailModal(company, activeSubtab = 'ringkasan') {
+        if (deferViewRead(openCompanyDetailModal, ...arguments)) return;
         const panel = showFlow(company.name);
         panel.setAttribute('data-company-detail-id', company.id);
-        flowText(panel, 'Unit Usaha Operasional', `${company.name} · Sektor ${company.sectorModel || company.sector || 'Bisnis'}`);
+        const detailSectorKey = (company.sector || company.sectorModel || '').toUpperCase();
+        const detailSectorMap = {
+            'MANUFAKTUR': 'Manufaktur & Produksi',
+            'RITEL': 'Ritel & Distribusi',
+            'CONSUMER': 'Ritel & Konsumer',
+            'JASA': 'Jasa & Konsultasi',
+            'FINANCIAL': 'Keuangan & Finansial',
+            'ENERGY': 'Energi & Sumber Daya',
+            'TECHNOLOGY': 'Teknologi & Digital'
+        };
+        const detailSectorIndo = detailSectorMap[detailSectorKey] || company.sector || 'Bisnis';
+        flowText(panel, 'Unit Usaha Operasional', `${company.name} · Sektor ${detailSectorIndo}`);
 
         const navWrap = document.createElement('div');
         navWrap.className = 'company-local-nav';
@@ -2960,12 +3219,14 @@
         contentBox.className = 'company-subtab-box';
 
         function selectCompanySubtab(currentTabId) {
+            const changed = navWrap.querySelector('.subtab-pill.active')?.dataset.tabId !== currentTabId;
             navWrap.querySelectorAll('.subtab-pill').forEach(btn => {
                 const isActive = btn.dataset.tabId === currentTabId;
                 btn.classList.toggle('active', isActive);
                 btn.setAttribute('aria-pressed', String(isActive));
             });
             renderCompanySubtabContent(currentTabId);
+            if (changed) playUiEntrance(contentBox, 160, 0);
         }
 
         subtabs.forEach(tab => {
@@ -2983,27 +3244,25 @@
         function renderCompanySubtabContent(currentTabId) {
             contentBox.replaceChildren();
 
-            let c = company;
-            if (bridge.getCompanies) {
-                try {
-                    const compRes = JSON.parse(bridge.getCompanies());
-                    const fresh = (compRes.companies || []).find(x => x.id === company.id);
-                    if (fresh) c = fresh;
-                } catch(e) {}
-            }
+            const c = latestSnapshot?.companySummaries?.find(item => item.id === company.id) || company;
 
             if (currentTabId === 'ringkasan') {
                 const card = document.createElement('section');
                 card.className = 'card';
                 card.innerHTML = `<h2 class="card-title">Ringkasan Operasional Perusahaan</h2>`;
                 flowText(card, 'Tingkat skala', `Level ${c.level} (${c.sectorModel || c.sector})`);
-                flowText(card, 'Saldo kas perusahaan', `Rp ${Number(c.cash || 0).toLocaleString('id-ID')}`);
-                flowText(card, 'CEO / pimpinan', c.ceoName);
-                flowText(card, 'Proyeksi pendapatan', `+Rp ${Number(c.dailyRevenue || 0).toLocaleString('id-ID')} / hari`);
-                flowText(card, 'Beban gaji (payroll)', `-Rp ${Number(c.dailyPayroll || 0).toLocaleString('id-ID')} / hari`);
-                flowText(card, 'Biaya operasional & fasilitas', `-Rp ${Number(c.dailyOperatingCost || 0).toLocaleString('id-ID')} / hari`);
-                const net = Number(c.dailyNetProfit != null ? c.dailyNetProfit : (Number(c.dailyRevenue || 0) - Number(c.dailyPayroll || 0) - Number(c.dailyOperatingCost || 0)));
-                flowText(card, 'Laba bersih harian', `Rp ${net.toLocaleString('id-ID')} / hari`);
+                for (const [field, label] of [
+                    ['cashflow', 'Arus kas bersih · hari terakhir'], ['cash', 'Kas usaha'], ['date', 'Data usaha']
+                ]) flowText(card, label, '––').querySelector('strong').dataset.companySummary = field;
+                updateCompanySummary(card, c);
+                const projection = node('details');
+                projection.append(node('summary', '', 'Proyeksi pendapatan & biaya'));
+                flowText(projection, 'CEO / pimpinan', c.ceoName);
+                flowText(projection, 'Pendapatan harian', formatMoney(c.dailyRevenue));
+                flowText(projection, 'Gaji harian', formatMoney(c.dailyPayroll));
+                flowText(projection, 'Biaya operasional', formatMoney(c.dailyOperatingCost));
+                flowText(projection, 'Perkiraan laba bersih', formatMoney(c.dailyNetProfit));
+                card.append(projection);
 
                 const upBtn = document.createElement('button');
                 upBtn.className = 'btn-primary';
@@ -3032,7 +3291,10 @@
 
                 const staffList = document.createElement('div');
                 staffList.style.marginTop = '12px';
-                const emps = c.employees || [];
+                let emps = c.employees || [];
+                try {
+                    if (!clockSyncRunning && bridge.getCompanyStaff) emps = bridgeResult('getCompanyStaff', c.id).employees || [];
+                } catch (error) { flowText(staffList, 'Tim & SDM', error.message); }
                 if (!emps.length) {
                     flowText(card, 'Staf operasional', 'Belum ada pegawai direkrut. Rekrut staf untuk meningkatkan kapasitas produksi dan moral.');
                 } else {
@@ -3041,7 +3303,7 @@
                         row.className = 'data-row';
                         const identity = node('div');
                         identity.append(node('strong', '', emp.name), node('small', '', `${emp.roleLabel || emp.role} · Level ${emp.level}`));
-                        row.append(identity, node('strong', '', `${formatMoney(emp.dailySalary)} / hari`));
+                        row.append(identity, node('strong', '', `${formatMoney(emp.salary)} / hari`));
                         staffList.append(row);
                     });
                     card.append(staffList);
@@ -3068,7 +3330,7 @@
                 const card = document.createElement('section');
                 card.className = 'card';
                 card.innerHTML = `<h2 class="card-title">Keuangan, Modal & Laporan Usaha</h2>`;
-                flowText(card, 'Saldo kas usaha', `Rp ${Number(c.cash || 0).toLocaleString('id-ID')}`);
+                flowText(card, 'Saldo kas usaha', formatMoney(c.cash)).querySelector('strong').dataset.companySummary = 'cash';
                 flowText(card, 'Tunggakan gaji', `Rp ${Number(c.payrollArrears || 0).toLocaleString('id-ID')}`);
 
                 const actionGroup = document.createElement('div');
@@ -3087,26 +3349,33 @@
                 actionGroup.append(capBtn, loanBtn);
                 card.append(actionGroup);
 
-                // Riwayat Laporan Harian
-                const reportHeading = document.createElement('h3');
-                reportHeading.className = 'card-title';
-                reportHeading.textContent = 'Riwayat Laporan Keuangan Harian';
-                card.append(reportHeading);
-
-                const reports = c.operationalReports || [];
-                if (!reports.length) {
-                    flowText(card, 'Laporan keuangan', 'Belum ada siklus hari operasional yang diselesaikan.');
-                } else {
-                    reports.slice().reverse().forEach(rep => {
-                        const rRow = document.createElement('div');
-                        rRow.className = 'card';
-                        flowText(rRow, 'Hari / Tanggal', `Hari #${rep.day || rep.date || '-'}`);
-                        flowText(rRow, 'Pendapatan usaha', `+Rp ${Number(rep.revenue || 0).toLocaleString('id-ID')}`);
-                        flowText(rRow, 'Beban operasi & gaji', `-Rp ${(Number(rep.operatingCost || 0) + Number(rep.payrollPaid || 0)).toLocaleString('id-ID')}`);
-                        flowText(rRow, 'Arus kas bersih', `Rp ${Number(rep.netCashflow || 0).toLocaleString('id-ID')}`);
-                        card.append(rRow);
-                    });
-                }
+                const history = node('details');
+                const reportsPanel = node('div');
+                history.append(node('summary', '', 'Laporan harian'), reportsPanel);
+                history.addEventListener('toggle', function loadHistory() {
+                    if (!history.open || flowPanel !== panel || !history.isConnected) return;
+                    if (deferViewRead(loadHistory)) return;
+                    reportsPanel.replaceChildren();
+                    try {
+                        const result = bridgeResult('getCompanyOperationsReports', c.id);
+                        const reports = result.reports || [];
+                        if (!reports.length) flowText(reportsPanel, 'Laporan harian', 'Belum ada laporan');
+                        reports.slice().reverse().forEach(rep => {
+                            const row = node('div', 'card');
+                            flowText(row, 'Tanggal', new Date(rep.day * 86400000).toISOString().slice(0, 10));
+                            flowText(row, 'Pendapatan', formatMoney(rep.revenue));
+                            flowText(row, 'Gaji dibayar', formatMoney(rep.payrollPaid));
+                            flowText(row, 'Biaya operasi', formatMoney(rep.operatingCost));
+                            flowText(row, 'Tunggakan gaji', formatMoney(rep.payrollArrears));
+                            flowText(row, 'Arus kas bersih', companyCashflowLabel(rep));
+                            reportsPanel.append(row);
+                        });
+                    } catch (error) {
+                        flowText(reportsPanel, 'Laporan belum dapat dimuat', error.message);
+                        flowButton(reportsPanel, 'Coba lagi', loadHistory);
+                    }
+                });
+                card.append(history);
                 contentBox.append(card);
             }
         }
@@ -3266,6 +3535,7 @@
                     showGameToast('success', buy ? 'Koleksi Berhasil Dibeli!' : 'Koleksi Berhasil Terjual!', buy ? `${item.name} berhasil dibeli seharga ${transAmount}. Masuk ke galeri aset mewah.` : `${item.name} berhasil dijual seharga ${transAmount}.`);
                     refreshSnapshot();
                     renderCollectionsGallery(container, isModal);
+                    playUiAccent(container.querySelector(`[data-collection-id="${CSS.escape(String(item.id))}"]`));
                 } catch(err) {
                     showGameToast('info', buy ? 'Pembelian Gagal' : 'Penjualan Gagal', err.message);
                 }
@@ -3575,6 +3845,7 @@
     }
 
     function openMandateDetailModal(mandate) {
+        if (deferViewRead(openMandateDetailModal, ...arguments)) return;
         const panel = showFlow('Detail Mandat: ' + mandate.clientName);
         panel.setAttribute('data-mandate-detail-id', mandate.id);
 
@@ -3611,6 +3882,7 @@
                         refreshSnapshot();
                         closeFlow();
                         loadFirmaView('dana');
+                        playUiAccent(views.firma.querySelector(`[data-mandate-id="${CSS.escape(String(mandate.id))}"]`));
                     } catch (err) {
                         showGameToast('info', 'Penerimaan Mandat Ditolak', err.message);
                     }
@@ -3635,6 +3907,7 @@
     }
 
     function openFoundCompanyModal() {
+        if (deferViewRead(openFoundCompanyModal, ...arguments)) return;
         const panel = showFlow('Dirikan Perusahaan Baru');
         flowText(panel, 'Syarat & ketentuan', 'Pendirian anak usaha memerlukan modal minimal Rp 25.000.000 dari kas pribadi.');
 
@@ -3671,6 +3944,7 @@
         submitBtn.textContent = 'Resmikan Pendirian Perusahaan';
 
         const statusMsg = document.createElement('p');
+        statusMsg.setAttribute('role', 'status');
         statusMsg.style.margin = '8px 0';
 
         const companyId = generateSafeId('COMP');
@@ -3692,9 +3966,14 @@
                 submitBtn.disabled = true;
                 statusMsg.textContent = 'Perusahaan berhasil didirikan!';
                 statusMsg.style.color = 'var(--positive)';
+                playUiAccent(statusMsg, '--warning', 530);
                 showGameToast('success', 'Perusahaan Berhasil Didirikan!', `${name} resmi beroperasi.`);
                 refreshSnapshot();
-                setTimeout(() => { closeFlow(); loadFirmaView('usaha'); }, 600);
+                setTimeout(() => {
+                    if (!panel.isConnected) return;
+                    closeFlow();
+                    loadFirmaView('usaha');
+                }, 600);
             } catch (err) {
                 statusMsg.textContent = 'Gagal: ' + err.message;
                 statusMsg.style.color = 'var(--negative)';
@@ -3705,17 +3984,18 @@
     }
 
     function openCompanyStaffModal(company) {
+        if (deferViewRead(openCompanyStaffModal, ...arguments)) return;
         const panel = showFlow(`Pegawai · ${company.name}`);
         try {
             const staff = JSON.parse(bridge.getCompanyStaff(company.id));
             if (!staff.success) throw new Error(staff.message);
-            flowText(panel, 'Payroll harian', `Rp ${staff.dailyPayroll}`);
-            flowText(panel, 'Tunggakan gaji', `Rp ${staff.payrollArrears}`);
+            flowText(panel, 'Payroll harian', formatMoney(staff.dailyPayroll));
+            flowText(panel, 'Tunggakan gaji', formatMoney(staff.payrollArrears));
             flowText(panel, 'Waktu berlaku', 'Perubahan dihitung pada penyelesaian operasi harian berikutnya.');
             for (const employee of staff.employees) {
                 const card = node('section', 'card');
                 flowText(card, employee.name, `${employee.department} · ${employee.roleLabel} · Level ${employee.level}`);
-                flowText(card, 'Gaji harian', `Rp ${employee.salary}`);
+                flowText(card, 'Gaji harian', formatMoney(employee.salary));
                 const train = flowButton(card, 'Latih pegawai', () => openCompanyStaffReview(company, 'TRAIN', employee.id));
                 train.disabled = employee.level >= 5;
                 if (train.disabled) train.textContent = 'Level maksimum';
@@ -3729,7 +4009,7 @@
             for (const candidate of staff.candidates.filter(candidate => candidate.available)) {
                 const card = node('section', 'card');
                 flowText(card, candidate.name, `${candidate.department} · ${candidate.roleLabel}`);
-                flowText(card, 'Gaji harian', `Rp ${candidate.salary}`);
+                flowText(card, 'Gaji harian', formatMoney(candidate.salary));
                 flowButton(card, 'Tinjau perekrutan', () => openCompanyStaffReview(company, 'HIRE', candidate.id, candidate.role));
                 panel.append(card);
             }
@@ -3738,15 +4018,16 @@
 
     function openCompanyStaffReview(company, action, employeeId, role) {
         const panel = showFlow('Tinjau perubahan pegawai', true);
+        playUiEntrance(panel);
         const request = {companyId:company.id, action, employeeId, role, requestId:generateSafeId('STAFF')};
         try {
             const quote = JSON.parse(bridge.previewCompanyStaffAction(JSON.stringify(request)));
             if (!quote.success) throw new Error(quote.message);
             request.expectedVersion = quote.staffVersion;
             flowText(panel, 'Perusahaan', company.name);
-            flowText(panel, 'Biaya satu kali', `Rp ${quote.cost}`);
-            flowText(panel, 'Payroll harian', `Rp ${quote.dailyPayrollBefore} → Rp ${quote.dailyPayrollAfter}`);
-            flowText(panel, 'Gaji pegawai', `Rp ${quote.salaryBefore} → Rp ${quote.salaryAfter}`);
+            flowText(panel, 'Biaya satu kali', formatMoney(quote.cost));
+            flowText(panel, 'Payroll harian', `${formatMoney(quote.dailyPayrollBefore)} → ${formatMoney(quote.dailyPayrollAfter)}`);
+            flowText(panel, 'Gaji pegawai', `${formatMoney(quote.salaryBefore)} → ${formatMoney(quote.salaryAfter)}`);
             flowText(panel, 'Mulai berlaku', 'Operasi harian berikutnya; tunggakan lama tetap wajib dibayar.');
             const status = node('p'); status.setAttribute('role','status'); panel.append(status);
             const submit = flowButton(panel, 'Konfirmasi perubahan pegawai', () => {
@@ -3755,6 +4036,7 @@
                     if (!receipt.success) throw new Error(receipt.message);
                     submit.disabled = true;
                     status.textContent = `Perubahan tersimpan. Bukti: ${receipt.receiptId}`;
+                    playUiAccent(status);
                     refreshSnapshot();
                     flowButton(panel, 'Kembali ke pegawai', () => openCompanyStaffModal(company));
                 } catch (error) { status.textContent = error.message; }
@@ -3763,6 +4045,7 @@
     }
 
     function openCompanyPolicyModal(company) {
+        if (deferViewRead(openCompanyPolicyModal, ...arguments)) return;
         const panel = showFlow(`Kebijakan kerja · ${company.name}`);
         flowText(panel, 'Kebijakan Kerja', 'Atur jam kerja dan tingkat fasilitas staf untuk efisiensi.');
 
@@ -3814,6 +4097,7 @@
     }
 
     function openCompanyCapitalModal(company) {
+        if (deferViewRead(openCompanyCapitalModal, ...arguments)) return;
         const panel = showFlow(`Transfer modal · ${company.name}`);
         flowText(panel, 'Arus kas modal', 'Pindahkan dana antara kas pribadi dan anak usaha. Total kekayaan pribadi tetap konsisten.');
 
@@ -3844,7 +4128,8 @@
         const statusMsg = document.createElement('p');
         statusMsg.style.margin = '8px 0';
 
-        submitBtn.onclick = () => {
+        submitBtn.onclick = function reviewCapitalTransfer() {
+            if (deferViewRead(reviewCapitalTransfer)) return;
             try {
                 const amt = Number(amtInput.value);
                 if (amt <= 0) throw new Error('Jumlah transfer harus lebih dari 0');
@@ -3867,18 +4152,22 @@
         panel.append(dirLabel, dirSelect, amtLabel, amtInput, submitBtn, statusMsg);
     }
 
-    function commandReview(title, quote, rows, execute, after) {
+    function commandReview(title, quote, rows, execute, after, milestone = false) {
         if (!quote || quote.success === false || quote.eligible === false) throw new Error((quote && quote.message) || 'Syarat transaksi belum terpenuhi');
         const panel = showFlow(title);
+        playUiEntrance(panel);
         rows.forEach(([label,value]) => flowText(panel,label,String(value)));
         const requestId = 'CMD-' + Date.now() + '-' + Math.random().toString(36).slice(2,10);
         const status = node('p'); status.setAttribute('role','status'); panel.append(status);
-        const button = flowButton(panel, 'Konfirmasi', () => {
+        const button = flowButton(panel, 'Konfirmasi', async () => {
             button.disabled = true; status.textContent = 'Memproses…';
             try {
+                if (clockSyncRunning) await clockSyncPromise;
                 const result = JSON.parse(execute(requestId));
                 if (!result || result.success === false) throw new Error((result && result.message) || 'Hasil belum terkonfirmasi');
                 status.textContent = 'Tindakan selesai dan tersimpan.';
+                if (milestone) playUiAccent(panel.querySelector('.data-row'), '--warning', 530);
+                else playUiAccent(status);
                 refreshSnapshot();
                 flowButton(panel, 'Selesai', () => { closeFlow(); if (after) after(); });
             } catch (error) { button.disabled = false; status.textContent = error.message + ' Ulangi dengan permintaan yang sama.'; }
@@ -3886,6 +4175,7 @@
     }
 
     function reviewCompanyAction(request) {
+        if (deferViewRead(reviewCompanyAction, request)) return;
         try {
         const quote = bridgeResult('previewCompanyAction',JSON.stringify(request));
         commandReview(request.action === 'UPGRADE' ? 'Review peningkatan perusahaan' : 'Review kebijakan kerja', quote, [
@@ -3893,7 +4183,7 @@
             ['Gaji harian', `${formatMoney(quote.dailyPayrollBefore)} → ${formatMoney(quote.dailyPayrollAfter)}`],
             ['Biaya operasi', `${formatMoney(quote.dailyOperatingCostBefore)} → ${formatMoney(quote.dailyOperatingCostAfter)}`],
             ['Berlaku', 'Pada perhitungan operasional berikutnya']
-        ], requestId => bridge.executeCompanyAction(JSON.stringify(Object.assign({}, request,{requestId,expectedVersion:quote.version}))), loadFirmaView);
+        ], requestId => bridge.executeCompanyAction(JSON.stringify(Object.assign({}, request,{requestId,expectedVersion:quote.version}))), loadFirmaView, request.action === 'UPGRADE');
         } catch(error) { const panel=showFlow('Transaksi Usaha Belum Diproses');flowText(panel,'Alasan',error.message); }
     }
 
@@ -3902,7 +4192,8 @@
         const label = node('label','','Jumlah unit'); const input = node('input','input-field');
         input.type='number'; input.min='1'; input.step='1'; input.value='1'; input.id='multiasset-quantity'; label.htmlFor=input.id;
         panel.append(label,input); const status=node('p'); status.setAttribute('role','status'); panel.append(status);
-        flowButton(panel,'Tinjau transaksi',()=>{
+        flowButton(panel,'Tinjau transaksi',function reviewMultiAsset() {
+            if (deferViewRead(reviewMultiAsset)) return;
             try {
                 const request={instrumentId:product.id,buy,quantity:Number(input.value)};
                 const quote=JSON.parse(bridge.multiAssetOrder(JSON.stringify(request)));
@@ -3927,7 +4218,7 @@
             const option = node('option', '', `${stock.ticker} · ${stock.exchange} · ${stock.name}`);
             option.value = stock.id; select.append(option);
         });
-        if (multiple) { select.size = 5; flowText(panel, 'Pilihan', 'Pilih 2–4 instrumen. Gunakan Ctrl/Command di desktop untuk memilih lebih dari satu.'); }
+        if (multiple) { select.size = 5; flowText(panel, 'Pilihan', 'Pilih 2–4 instrumen. Sentuh untuk memilih atau gunakan tombol Ctrl/Command pada keyboard desktop.'); }
         panel.append(caption, select); return select;
     }
 
@@ -4041,6 +4332,7 @@
     }
 
     function openResearchTiersModal() {
+        if (deferViewRead(openResearchTiersModal, ...arguments)) return;
         openResearchTerminal();
         const packages = document.getElementById('research-packages');
         if (packages) { packages.open = true; packages.scrollIntoView({block:'start'}); }
@@ -4088,6 +4380,7 @@
                             const result = bridgeResult('subscribeResearchTier', t.name);
                             if (!result.success) throw new Error(result.message || 'Langganan gagal.');
                             refreshSnapshot(); loadKeuanganView('radar');
+                            playUiAccent(views.keuangan.querySelector('.research-summary'));
                         } catch (err) { error.textContent = err.message; }
                     };
                     card.append(buy, error);
@@ -4139,13 +4432,19 @@
     let currentKalenderFilter = 'ALL';
     let currentKalenderDayOffset = 0;
 
-    function loadKeuanganView(activeSubtab) {
-        if (['makro', 'radar', 'bank', 'kalender'].includes(activeSubtab)) currentKeuanganSubtab = activeSubtab;
-        if (clockSyncRunning) {
-            clockSyncPromise.then(() => { if (currentTab === 'keuangan') loadKeuanganView(); }).catch(() => {});
+    function loadKeuanganView(activeSubtab, localCalendarOnly = false) {
+        if (activeSubtab === 'kalender' && nativeCalendarEnabled) {
+            try {
+                const opened = bridgeResult('openNativeCalendar');
+                if (!opened.success) throw new Error(opened.message);
+                nativeCalendarVisible = true;
+                pendingViewReads.delete(loadKeuanganView);
+            } catch (error) { showGameToast('warning', 'Kalender belum dibuka', error.message || 'Coba lagi sebentar.'); }
             return;
         }
-        refreshSnapshot();
+        if (['makro', 'radar', 'bank', 'kalender'].includes(activeSubtab)) currentKeuanganSubtab = activeSubtab;
+        if (deferViewRead(loadKeuanganView, ...arguments)) return;
+        if (!localCalendarOnly) refreshSnapshot();
         const view = views.keuangan;
         if (!view) return;
 
@@ -4167,29 +4466,40 @@
             view.append(heading, subnav, content);
         }
 
-        const btnMakro = document.getElementById('keuangan-subtab-makro');
-        const btnRadar = document.getElementById('keuangan-subtab-radar');
-        const btnBank = document.getElementById('keuangan-subtab-bank');
-        const btnKalender = document.getElementById('keuangan-subtab-kalender');
-
-        if (btnMakro) btnMakro.onclick = () => loadKeuanganView('makro');
-        if (btnRadar) btnRadar.onclick = () => loadKeuanganView('radar');
-        if (btnBank) btnBank.onclick = () => loadKeuanganView('bank');
-        if (btnKalender) btnKalender.onclick = () => loadKeuanganView('kalender');
-
         subnav.querySelectorAll('.subtab-pill').forEach(btn => {
             const isTarget = btn.getAttribute('data-keuangan-subtab') === currentKeuanganSubtab;
             btn.classList.toggle('active', isTarget);
             btn.setAttribute('aria-pressed', String(isTarget));
         });
 
+        const calendarFocus = localCalendarOnly && content.contains(document.activeElement)
+            ? document.activeElement.dataset.calendarChoice : null;
+        const previousRibbonScroll = localCalendarOnly ? content.querySelector('.calendar-ribbon')?.scrollLeft : null;
         content.replaceChildren();
+        content.classList.toggle('calendar-agenda', currentKeuanganSubtab === 'kalender');
 
         if (currentKeuanganSubtab === 'makro') renderKeuanganMakro(content);
         else if (currentKeuanganSubtab === 'radar') renderKeuanganRadar(content);
         else if (currentKeuanganSubtab === 'bank') renderKeuanganBank(content);
-        else if (currentKeuanganSubtab === 'kalender') renderKeuanganKalender(content);
+        else if (currentKeuanganSubtab === 'kalender') {
+            renderKeuanganKalender(content, localCalendarOnly);
+            if (localCalendarOnly) {
+                const ribbon = content.querySelector('.calendar-ribbon');
+                if (ribbon && previousRibbonScroll != null) ribbon.scrollLeft = previousRibbonScroll;
+                if (calendarFocus) content.querySelector(`[data-calendar-choice="${CSS.escape(calendarFocus)}"]`)?.focus({ preventScroll: true });
+                playUiAccent(content.querySelector('.calendar-agenda-heading'));
+            }
+        }
     }
+
+    window.finishNativeCalendar = destination => {
+        nativeCalendarVisible = false;
+        requestClockSync(true).catch(() => {});
+        if (destination === 'IPO') openIpoCenter();
+        else if (destination === 'BANK') loadKeuanganView('bank');
+        else if (destination === 'MARKET') switchTab('pasar');
+        else loadKeuanganView('makro');
+    };
 
     let keuanganNewsFilter = 'all';
 
@@ -4432,6 +4742,7 @@
         });
 
         const heroCard = node('section', 'card');
+        heroCard.id = 'bank-deposit-summary';
         heroCard.append(node('span', 'eyebrow', 'DANA TERKUNCI DI PERBANKAN'));
         const hBig = node('div', 'metric-hero', activeDeps.length > 0 ? `Rp ${totalPrincipal.toLocaleString('id-ID')}` : 'Rp 0');
         hBig.style.cssText = 'font-size:1.5rem; font-weight:700; color:var(--gold); margin:4px 0;';
@@ -4467,6 +4778,7 @@
                                 showGameToast('success', 'Pencairan Berhasil', 'Pokok deposito berhasil diproses ke kas IDR Anda.');
                                 refreshSnapshot();
                                 loadKeuanganView('bank');
+                                playUiAccent(document.getElementById('bank-deposit-summary'));
                             } else showGameToast('error', 'Pencairan Gagal', res.message || 'Pencairan ditolak bank.');
                         } catch (err) { showGameToast('error', 'Galat Pencairan', err.message); }
                     };
@@ -4547,197 +4859,109 @@
 
     let currentKalenderViewMode = 'BY_DAY';
 
-    function renderKeuanganKalender(parent) {
-        parent.dataset.calendarDate = gameDateKey(Number(latestSnapshot?.clock?.timestamp) || anchorGameTimestamp);
-        // 0. Toggle Mode Tampilan Sesuai Catatan Pemilik (Comment 2: Pilih Hari vs Urutkan Semua Hari)
-        const viewModeBar = node('div', 'subtab-pills-bar');
-        viewModeBar.style.cssText = 'display:flex; gap:6px; background:rgba(0,0,0,0.4); padding:4px; border-radius:12px; border:1px solid var(--border); margin-bottom:12px;';
-        
-        const btnModeDay = node('button', `subtab-pill ${currentKalenderViewMode === 'BY_DAY' ? 'active' : ''}`, '📅 Pilih Hari');
-        btnModeDay.style.cssText = 'flex:1; padding:7px 0; font-size:0.78rem; font-weight:700; text-align:center; border-radius:9px;';
-        btnModeDay.onclick = () => { currentKalenderViewMode = 'BY_DAY'; loadKeuanganView('kalender'); };
+    let calendarAgendaCache = null;
 
-        const btnModeAll = node('button', `subtab-pill ${currentKalenderViewMode === 'ALL_DAYS' ? 'active' : ''}`, '📋 Urutkan Semua Hari');
-        btnModeAll.style.cssText = 'flex:1; padding:7px 0; font-size:0.78rem; font-weight:700; text-align:center; border-radius:9px;';
-        btnModeAll.onclick = () => { currentKalenderViewMode = 'ALL_DAYS'; loadKeuanganView('kalender'); };
-
-        viewModeBar.append(btnModeDay, btnModeAll);
-        parent.append(viewModeBar);
-
-        // 1. Ribbon Tanggal Geser Horizontal (Hanya ditampilkan pada mode Per Hari)
+    function renderKeuanganKalender(parent, reuseAgenda = false) {
+        let agenda;
+        try {
+            const today = gameDateKey(Number(latestSnapshot?.clock?.timestamp) || anchorGameTimestamp);
+            const validCache = calendarAgendaCache?.runId === latestSnapshot?.runId && calendarAgendaCache?.today === today;
+            agenda = reuseAgenda && validCache ? calendarAgendaCache : bridgeResult('getCalendarAgenda');
+            if (!agenda.success || !Array.isArray(agenda.events)) throw new Error(agenda.message || 'Agenda belum dapat dimuat.');
+            calendarAgendaCache = agenda;
+        } catch (error) {
+            emptyState(parent, 'Kalender belum dimuat', error.message);
+            const retry = node('button', 'btn-secondary', 'Coba lagi');
+            retry.onclick = () => loadKeuanganView('kalender');
+            parent.append(retry);
+            return;
+        }
+        parent.dataset.calendarDate = agenda.today;
+        const events = agenda.events;
+        const matches = (event, date) => (!date || (event.startDate <= date && date <= event.endDate))
+            && (currentKalenderFilter === 'ALL' || event.category === currentKalenderFilter);
+        const formatDate = value => new Date(value + 'T12:00:00+07:00').toLocaleDateString('id-ID',
+            {timeZone:'Asia/Jakarta',day:'numeric',month:'short',year:'numeric'});
+        const modeBar = node('div', 'subtab-pills-bar calendar-mode-bar');
+        [['BY_DAY','📅 Pilih Hari'],['ALL_DAYS','📋 Urutkan Semua Hari']].forEach(([mode, label]) => {
+            const button = node('button', 'subtab-pill', label);
+            button.dataset.calendarChoice = mode;
+            button.type = 'button'; button.classList.toggle('active', currentKalenderViewMode === mode);
+            button.setAttribute('aria-pressed', String(currentKalenderViewMode === mode));
+            button.onclick = () => {
+                if (currentKalenderViewMode === mode) return;
+                currentKalenderViewMode = mode;
+                loadKeuanganView('kalender', true);
+            };
+            modeBar.append(button);
+        });
+        parent.append(modeBar);
+        const selectedDate = gameDateKey(Number(agenda.timestamp) + currentKalenderDayOffset * 86400000);
         if (currentKalenderViewMode === 'BY_DAY') {
             const ribbon = node('div', 'calendar-ribbon');
-            const currentSimMs = Number(latestSnapshot?.clock?.timestamp) || anchorGameTimestamp || Date.now();
-            const offsets = [-1, 0, 1, 2, 3, 4];
-            const days = offsets.map(offset => {
-                const targetDate = new Date(currentSimMs + offset * 86400000);
-                const dayNum = targetDate.toLocaleDateString('id-ID', { timeZone: 'Asia/Jakarta', day: 'numeric' });
-                const weekday = targetDate.toLocaleDateString('id-ID', { timeZone: 'Asia/Jakarta', weekday: 'short' }).toUpperCase();
-                let label = weekday;
-                if (offset === -1) label = 'KEMARIN';
-                else if (offset === 0) label = 'HARI INI';
-                else if (offset === 1) label = 'BESOK';
-                return {
-                    label: label,
-                    day: dayNum,
-                    active: currentKalenderDayOffset === offset,
-                    offset: offset,
-                    hasDot: offset >= 0 && offset <= 2
+            [-1,0,1,2,3,4].forEach(offset => {
+                const date = gameDateKey(Number(agenda.timestamp) + offset * 86400000);
+                const target = new Date(date + 'T12:00:00+07:00');
+                const label = offset === -1 ? 'KEMARIN' : offset === 0 ? 'HARI INI' : offset === 1 ? 'BESOK'
+                    : target.toLocaleDateString('id-ID', {timeZone:'Asia/Jakarta',weekday:'short'}).toUpperCase();
+                const button = node('button', `day-card ${currentKalenderDayOffset === offset ? 'active' : ''}`);
+                button.dataset.calendarChoice = 'day-' + offset;
+                button.type = 'button'; button.setAttribute('aria-label', label + ' ' + formatDate(date));
+                button.setAttribute('aria-pressed', String(currentKalenderDayOffset === offset));
+                button.append(node('small','',label),node('strong','',target.toLocaleDateString('id-ID',{timeZone:'Asia/Jakarta',day:'numeric'})));
+                if (events.some(event => matches(event, date))) button.append(node('span','day-dot'));
+                button.onclick = () => {
+                    if (currentKalenderDayOffset === offset) return;
+                    currentKalenderDayOffset = offset;
+                    loadKeuanganView('kalender', true);
                 };
-            });
-
-            days.forEach(d => {
-                const dCard = node('div', `day-card ${d.active ? 'active' : ''}`);
-                dCard.innerHTML = `<small style="${d.offset === 0 ? 'color:var(--positive);' : ''}">${d.label}</small><strong>${d.day}</strong>${d.hasDot ? '<span class="day-dot"></span>' : ''}`;
-                dCard.onclick = () => {
-                    currentKalenderDayOffset = d.offset;
-                    loadKeuanganView('kalender');
-                };
-                ribbon.append(dCard);
+                ribbon.append(button);
             });
             parent.append(ribbon);
         }
-
-        // 2. Kategori Filter Chips (Singkat, Padat, Nyaman & Muat 1 Baris Penuh - Comment 3)
         const filters = node('div', 'cal-filters');
-        const cats = [
-            { id: 'ALL', label: 'Semua 5' },
-            { id: 'IPO', label: '🚀 IPO' },
-            { id: 'DIV', label: '💰 Div' },
-            { id: 'DEP', label: '🏦 Bank' },
-            { id: 'EARN', label: '📊 Lap' },
-            { id: 'MACRO', label: '🏛️ Makro' }
-        ];
-
-        cats.forEach(c => {
-            const chip = node('button', `cal-chip ${currentKalenderFilter === c.id ? 'active' : ''}`, c.label);
-            chip.onclick = () => {
-                currentKalenderFilter = c.id;
-                loadKeuanganView('kalender');
+        [['ALL','Semua'],['IPO','🚀 IPO'],['DIV','💰 Dividen'],['DEP','🏦 Bank'],['EARN','📊 Laporan'],['MACRO','🏛️ Makro']].forEach(([category,label]) => {
+            const button = node('button', `cal-chip ${currentKalenderFilter === category ? 'active' : ''}`, label);
+            button.dataset.calendarChoice = category;
+            button.type = 'button'; button.setAttribute('aria-pressed',String(currentKalenderFilter === category));
+            button.onclick = () => {
+                if (currentKalenderFilter === category) return;
+                currentKalenderFilter = category;
+                loadKeuanganView('kalender', true);
             };
-            filters.append(chip);
+            filters.append(button);
         });
         parent.append(filters);
-
-        // 3. Header Hari Aktif
-        const headerTitle = node('div', 'card');
-        headerTitle.style.padding = '8px 12px';
-        let selectedDateKey = '';
-        if (currentKalenderViewMode === 'ALL_DAYS') {
-            headerTitle.innerHTML = `<span class="eyebrow" style="color:var(--gold);">DAFTAR SELURUH AGENDA (URUT SESUAI HARI)</span>`;
-        } else {
-            const currentSimMs = Number(latestSnapshot?.clock?.timestamp) || anchorGameTimestamp || Date.now();
-            const activeDate = new Date(currentSimMs + currentKalenderDayOffset * 86400000);
-            selectedDateKey = gameDateKey(activeDate.getTime());
-            const dateStr = activeDate.toLocaleDateString('id-ID', { timeZone: 'Asia/Jakarta', day: 'numeric', month: 'short', year: 'numeric' }).toUpperCase();
-            headerTitle.innerHTML = `<span class="eyebrow" style="color:var(--gold);">AGENDA · ${currentKalenderDayOffset === 0 ? 'HARI INI (' + dateStr + ')' : 'TANGGAL ' + dateStr}</span>`;
-        }
-        parent.append(headerTitle);
-
-        // 4. Daftar Agenda Aksi Korporasi & Pasar
-        // IPO Offering
-        if (currentKalenderFilter === 'ALL' || currentKalenderFilter === 'IPO') {
-            try {
-                if (bridge.getIpoOfferings) {
-                    const ipoRes = JSON.parse(bridge.getIpoOfferings() || '[]');
-                    const ipoList = Array.isArray(ipoRes) ? ipoRes : (ipoRes?.offerings || []);
-                    if (ipoList && ipoList.length > 0) {
-                        ipoList.forEach(ipo => {
-                            if (currentKalenderViewMode === 'BY_DAY') {
-                                const matchesDate = ipo.offeringStartDate === selectedDateKey || ipo.listingDate === selectedDateKey;
-                                if (!matchesDate) return;
-                            }
-                            const c = node('div', 'agenda-card ipo');
-                            c.innerHTML = `
-                                <div class="agenda-icon" style="background:rgba(20,241,149,0.15); color:var(--positive);">🚀</div>
-                                <div class="agenda-info">
-                                    <b>IPO ${ipo.companyName} (${ipo.ticker})</b>
-                                    <small>Harga: ${ipo.offeringPrice} · Status: ${ipo.status || 'Penawaran'}</small>
-                                    <small style="color:var(--positive);">Alokasi Terbuka · Sisa Listing Terjadwal</small>
-                                </div>
-                            `;
-                            const act = node('div', 'agenda-action');
-                            const btnPesan = node('button', 'btn-mini', 'Pesan');
-                            btnPesan.onclick = () => openIpoCenter();
-                            act.append(btnPesan);
-                            c.append(act);
-                            parent.append(c);
-                        });
-                    }
-                }
-            } catch (e) { console.warn('Agenda IPO:', e); }
-        }
-
-        // Agenda Event Riset & Makro
-        try {
-            if (bridge.getResearchFeed) {
-                const rf = JSON.parse(bridge.getResearchFeed());
-                if (rf && rf.calendar && rf.calendar.length > 0) {
-                    rf.calendar.forEach(ev => {
-                        if (currentKalenderViewMode === 'BY_DAY' && ev.date && ev.date !== selectedDateKey) return;
-                        const isEarn = (ev.category || '').includes('EARNING');
-                        const isDiv = (ev.category || '').includes('CORPORATE') || (ev.category || '').includes('DIVIDEND');
-                        const isMacro = (ev.category || '').includes('MACRO');
-
-                        if (currentKalenderFilter === 'DIV' && !isDiv) return;
-                        if (currentKalenderFilter === 'EARN' && !isEarn) return;
-                        if (currentKalenderFilter === 'MACRO' && !isMacro) return;
-
-                        const c = node('div', `agenda-card ${isDiv ? 'dividend' : isMacro ? 'macro' : ''}`);
-                        const icon = isDiv ? '💰' : isMacro ? '🏛️' : '📊';
-                        const color = isDiv ? 'var(--gold)' : isMacro ? 'var(--warning)' : '#C084FC';
-
-                        c.innerHTML = `
-                            <div class="agenda-icon" style="background:rgba(227,189,127,0.12); color:${color};">${icon}</div>
-                            <div class="agenda-info">
-                                <b>${ev.title}</b>
-                                <small>${ev.categoryLabel || ev.category || 'Aksi Pasar'} · Tanggal: ${ev.date}</small>
-                                <small style="color:var(--text-secondary);">${ev.details || 'Agenda resmi dunia game.'}</small>
-                            </div>
-                        `;
-                        const act = node('div', 'agenda-action');
-                        if (ev.relatedTicker) {
-                            const btnCek = node('button', 'btn-mini', 'Cek');
-                            btnCek.onclick = () => switchTab('pasar');
-                            act.append(btnCek);
-                        } else {
-                            act.innerHTML = `<span class="m-tag neutral" style="font-size:0.6rem;">AGENDA</span>`;
-                        }
-                        c.append(act);
-                        parent.append(c);
-                    });
-                }
+        const heading = node('div', 'card calendar-agenda-heading');
+        heading.append(node('strong','',currentKalenderViewMode === 'ALL_DAYS' ? 'Seluruh agenda · urut tanggal' : 'Agenda · ' + formatDate(selectedDate)));
+        parent.append(heading);
+        const visible = events.filter(event => matches(event, currentKalenderViewMode === 'BY_DAY' ? selectedDate : null));
+        visible.forEach(event => {
+            const kind = {IPO:['ipo','🚀'],DIV:['dividend','💰'],DEP:['bank','🏦'],EARN:['','📊'],MACRO:['macro','🏛️']}[event.category];
+            const card = node('div', 'agenda-card ' + kind[0]);
+            card.dataset.eventId = event.id; card.dataset.eventDate = event.startDate;
+            const info = node('div', 'agenda-info');
+            info.append(node('b','',event.title),node('small','',formatDate(event.startDate)
+                + (event.endDate !== event.startDate ? '–' + formatDate(event.endDate) : '')),
+                node('small','',event.status),node('small','',event.details));
+            card.append(node('div','agenda-icon',kind[1]),info);
+            if (event.action) {
+                const action = node('div','agenda-action');
+                const label = event.action === 'IPO' && currentKalenderViewMode === 'BY_DAY' && selectedDate !== agenda.today
+                    ? 'Lihat IPO' : event.actionLabel;
+                const button = node('button','btn-mini',label); button.type = 'button';
+                button.onclick = () => event.action === 'IPO' ? openIpoCenter() : event.action === 'BANK'
+                    ? loadKeuanganView('bank') : switchTab('pasar');
+                action.append(button); card.append(action);
             }
-        } catch (e) { console.warn('Agenda kalender riset:', e); }
-
-        // Deposito Jatuh Tempo
-        if (currentKalenderFilter === 'ALL' || currentKalenderFilter === 'DEP') {
-            try {
-                if (bridge.getActiveTimeDeposits) {
-                    const deps = JSON.parse(bridge.getActiveTimeDeposits());
-                    deps.forEach(d => {
-                        const c = node('div', 'agenda-card bank');
-                        c.innerHTML = `
-                            <div class="agenda-icon" style="background:rgba(59,130,246,0.15); color:#60A5FA;">🏦</div>
-                            <div class="agenda-info">
-                                <b>Jatuh Tempo Deposito ${d.bankName}</b>
-                                <small>Tenor ${d.tenorSessions || d.tenorDays} Hari Bursa · ${d.principal}</small>
-                                <small style="color:#60A5FA;">Akrual Bunga Berjalan: ${d.accruedInterest}</small>
-                            </div>
-                        `;
-                        const act = node('div', 'agenda-action');
-                        const btnDep = node('button', 'btn-mini', 'Kelola');
-                        btnDep.onclick = () => loadKeuanganView('bank');
-                        act.append(btnDep);
-                        c.append(act);
-                        parent.append(c);
-                    });
-                }
-            } catch (e) { console.warn('Agenda deposito:', e); }
-        }
+            parent.append(card);
+        });
+        if (!visible.length) emptyState(parent, 'Tidak ada agenda', 'Tidak ada agenda untuk kategori dan tanggal yang dipilih.');
     }
 
+
     function loadRisetView() {
+        if (deferViewRead(loadRisetView)) return;
         refreshSnapshot();
         const view = views.riset;
         view.replaceChildren();
@@ -4759,10 +4983,9 @@
             }
         } catch(e) {}
         headerCard.innerHTML = `
-            <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div style="display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between; align-items:center;">
                 <div>
                     <h1 style="font-size:1.15rem; color:var(--text); margin:0;">Menu & Pengaturan</h1>
-                    <small style="color:var(--text-secondary);">Karier, teknologi trading, dan preferensi akun</small>
                 </div>
                 <span class="m-tag neutral" style="font-size:0.75rem;">Lv.${pLevel} · ${pRank}</span>
             </div>
@@ -4773,47 +4996,48 @@
         const g1 = createHubGroup('Profil & Karier');
         g1.list.append(
             createHubRow('👤', 'Profil Trader', 'Ubah nama akun dan lihat statistik performamu', pRank, () => openPlayerProfileModal()),
-            createHubRow('🎨', 'Avatar & Ikon Profil', 'Pilih ikon avatar untuk profil investor Anda', 'Avatar', () => openAvatarPickerModal()),
+            createHubRow('🎨', 'Avatar & Ikon Profil', 'Pilih ikon avatar untuk profil investor Anda', null, () => openAvatarPickerModal()),
             createHubRow('🏆', 'Pencapaian & XP', 'Daftar lencana dan progres kenaikan level', `Level ${pLevel}`, () => openAchievementsModal()),
-            createHubRow('🎯', 'Gaya Trading', 'Analisis kebiasaan dan gaya investasimu di bursa', 'Gaya', () => openInvestorArchetypeModal()),
-            createHubRow('🌟', 'Warisan Prestise', 'Mulai Era Baru dengan lencana kosmetik prestise & modal awal Rp 50 Juta', 'Warisan', () => openPrestigeModal())
+            createHubRow('🎯', 'Gaya Trading', 'Analisis kebiasaan dan gaya investasimu di bursa', null, () => openInvestorArchetypeModal()),
+            createHubRow('🌟', 'Warisan Prestise', 'Mulai Era Baru dengan lencana kosmetik prestise & modal awal Rp 50 Juta', null, () => openPrestigeModal())
         );
         view.append(g1.card);
 
         // Group 2: Tantangan & Peringkat
         const g2 = createHubGroup('Tantangan & Peringkat');
         g2.list.append(
-            createHubRow('📋', 'Misi Tantangan', 'Target harian dan mingguan berhadiah kas & XP', 'Target', () => openPeriodicMissionsModal()),
-            createHubRow('🥇', 'Liga & Peringkat', 'Bersaing mengejar cuan melawan trader lain', 'Liga', () => openLeagueAndRivalModal()),
-            createHubRow('⚔️', 'Duel Bos Taipan', 'Tantang 4 bos pasar dalam adu cuan saham', 'Duel', () => openMarketBossModal())
+            createHubRow('📋', 'Misi Tantangan', 'Target harian dan mingguan berhadiah kas & XP', null, () => openPeriodicMissionsModal()),
+            createHubRow('🥇', 'Liga & Peringkat', 'Bersaing mengejar cuan melawan trader lain', null, () => openLeagueAndRivalModal()),
+            createHubRow('⚔️', 'Duel Bos Taipan', 'Tantang 4 bos pasar dalam adu cuan saham', null, () => openMarketBossModal())
         );
         view.append(g2.card);
 
         // Group 3: Teknologi, Riset & Booster
         const g3 = createHubGroup('Teknologi, Riset & Booster');
         g3.list.append(
-            createHubRow('🖥️', 'Terminal Riset Pro/Whale', 'Akses warta intelijen, order book L2, dan radar paus', 'Terminal', () => openResearchTerminal()),
-            createHubRow('📦', 'Kelola Paket Riset', 'Status paket terminal, perpanjangan, atau penghentian paket', 'Langganan', () => openResearchTiersModal()),
-            createHubRow('🧪', 'Laboratorium Strategi', 'Uji portofolio terhadap skenario krisis pasar', 'Lab', () => openStrategyLabModal()),
-            createHubRow('🌳', 'Pohon Teknologi', 'Buka automasi order dan diskon komisi broker', 'Teknologi', () => openTechTreeModal()),
-            createHubRow('⚡', 'Kartu Booster', 'Tingkatkan akurasi dan keuntungan secara instan', 'Booster', () => openResearchBoostersModal())
+            createHubRow('🖥️', 'Terminal Riset & Kelola Paket', 'Akses warta intelijen pasar, radar saham diskon, dan kelola paket langganan', null, () => openResearchTerminal()),
+            createHubRow('🌳', 'Pohon Teknologi', 'Buka automasi order dan diskon komisi broker', null, () => openTechTreeModal()),
+            createHubRow('⚡', 'Fasilitas Trading', 'Manfaat sementara dan sisa penggunaan', null, () => openResearchBoostersModal())
         );
         view.append(g3.card);
 
         // Group 4: Bantuan & Pengaturan Akun
         const g4 = createHubGroup('Bantuan & Pengaturan Akun');
         g4.list.append(
-            createHubRow('📖', 'Panduan Bermain', 'Aturan bursa 48x, istilah saham, dan tips cuan', 'Panduan', () => openTutorialModal()),
-            createHubRow('⏱️', 'Jadwal Sesi Bursa', 'Jam perdagangan sesi I, sesi II, dan pasar US', 'Waktu', () => openClockSyncModal()),
-            createHubRow('💾', 'Simpan Data (Save)', 'Cadangkan dan pulihkan data permainan', 'Simpan', () => openSaveManagementModal()),
-            createHubRow('🔔', 'Kotak Pesan', 'Riwayat transaksi dan pengumuman bursa', 'Pesan', () => openNotificationHistoryModal()),
-            createHubRow('🔄', 'Mulai Ulang Game', 'Hapus semua progres dan mulai karier baru dari awal', 'Atur Ulang', () => openNewGameConfirmationModal())
+            createHubRow('📖', 'Panduan Bermain', 'Aturan bursa 48x, istilah saham, dan tips cuan', null, () => openTutorialModal()),
+            createHubRow('⏱️', 'Jadwal Sesi Bursa', 'IDX dan US buka 24 jam; periksa jam game', null, () => openClockSyncModal()),
+            createHubRow('💾', 'Simpan Data (Save)', 'Cadangkan dan pulihkan data permainan', null, () => openSaveManagementModal()),
+            createHubRow('🔔', 'Notifikasi Android', 'Kategori, bunyi, dan jam tenang', null, () => openNotificationSettingsModal()),
+            createHubRow('🔔', 'Kotak Pesan', 'Riwayat transaksi dan pengumuman bursa', null, () => openNotificationHistoryModal()),
+            createHubRow('🔄', 'Mulai Ulang Game', 'Hapus semua progres dan mulai karier baru dari awal', null, () => openNewGameConfirmationModal())
         );
         view.append(g4.card);
     }
 
     function openPrestigeModal() {
+        if (deferViewRead(openPrestigeModal, ...arguments)) return;
         const panel = showFlow('Era Baru & Prestise');
+        playUiEntrance(panel, 160, 0);
         panel.setAttribute('data-modal-id', 'prestige-modal');
         flowText(panel, 'Informasi Era Baru', 'Masuki Era Baru untuk mereset perjalanan aktif. Sebagai bukti pencapaian karier, Anda memperoleh lencana kosmetik Era Baru dan memulai kembali dengan modal kas Rp 50.000.000.');
 
@@ -4895,6 +5119,7 @@
     }
 
     function openDailySponsorModal() {
+        if (deferViewRead(openDailySponsorModal, ...arguments)) return;
         const panel = showFlow('Hadiah Sponsor Harian');
         panel.setAttribute('data-modal-id', 'daily-sponsor-modal');
         flowText(panel, 'Bantuan Modal Bursa', 'Klaim dana bantuan operasional dari sponsor bursa resmi sekali setiap pergantian hari game.');
@@ -4947,9 +5172,11 @@
     }
 
     function openTutorialModal() {
+        if (deferViewRead(openTutorialModal, ...arguments)) return;
         const panel = showFlow('Panduan Bermain & Bantuan');
+        playUiEntrance(panel, 160, 0);
         panel.setAttribute('data-modal-id', 'tutorial-modal');
-        flowText(panel, 'Edukasi Mekanisme', 'Pelajari mekanisme pasar modal 24x, aturan bursa, dan strategi pengembangan kekayaan.');
+        flowText(panel, 'Edukasi Mekanisme', 'Pelajari mekanisme pasar modal 48×, aturan bursa, dan strategi pengembangan kekayaan.');
 
         const guides = [
             {
@@ -4958,7 +5185,7 @@
             },
             {
                 title: '2. Dua Pasar Bursa Utama (IDX & US)',
-                desc: 'Bursa Indonesia (IDX) buka pada pagi-sore hari dengan satuan 1 lot = 100 lembar. Bursa Amerika (US) buka pada malam-dini hari dengan satuan 1 unit = 1 lembar dalam valuta USD.'
+                desc: 'IDX dan US buka 24 jam setiap hari game; hari berganti pukul 00.00 WIB. IDX memakai 1 lot = 100 lembar, sedangkan US memakai 1 unit = 1 lembar dalam USD.'
             },
             {
                 title: '3. Jenis Order & Eksekusi',
@@ -4982,15 +5209,16 @@
     }
 
     function openClockSyncModal() {
+        if (deferViewRead(openClockSyncModal, ...arguments)) return;
         const panel = showFlow('Sinkronisasi Jam Bursa Game');
         panel.setAttribute('data-modal-id', 'clock-sync-modal');
-        flowText(panel, 'Waktu Dunia Terpadu', 'Jam bursa game diatur secara terpusat oleh engine Java dengan siklus 24x kecepatan waktu riil.');
+        flowText(panel, 'Waktu Dunia Terpadu', 'Jam bursa game diatur secara terpusat oleh engine Java dengan siklus 48× kecepatan waktu riil.');
 
         const card = node('section', 'card');
         card.append(node('h2', 'card-title', 'Status Jam Game Terkini'));
 
         const clock = latestSnapshot?.clock || {};
-        const rate = clock.rate != null ? Number(clock.rate) : 24;
+        const rate = clock.rate != null ? Number(clock.rate) : 48;
         flowText(card, 'Sesi Pasar Saat Ini', clock.sessionLabel || 'Sesi Game');
         flowText(card, 'Laju Waktu', `${rate}x kecepatan waktu nyata`);
         flowText(card, 'Status Perdagangan IDX', clock.isIdxTradingOpen ? 'Buka untuk Trading' : 'Tutup');
@@ -5023,44 +5251,153 @@
         panel.append(actions);
     }
 
-    function openNotificationHistoryModal() {
-        const panel = showFlow('Riwayat Notifikasi & Pesan');
-        panel.setAttribute('data-modal-id', 'notification-history-modal');
-        flowText(panel, 'Pusat Pesan', 'Riwayat pemberitahuan sistem, kesalahan transaksi, dan warta penting yang diterima selama sesi permainan ini.');
+    let refreshNotificationSettingsView = null;
 
-        const card = node('section', 'card');
-        card.append(node('h2', 'card-title', 'Pemberitahuan Terkini'));
-        const list = getToastHistory();
-        if (!list.length) {
-            emptyState(card, 'Belum ada riwayat pemberitahuan', 'Pemberitahuan dan warta penting yang muncul selama sesi akan tercatat di sini.');
-        } else {
-            const container = node('div', 'notification-history-list');
-            list.slice().reverse().forEach(item => {
-                const row = node('div', 'data-row notification-history-item');
-                row.style.marginBottom = '8px';
-                row.style.display = 'block';
-                const typeLabel = item.type === 'error' ? 'ERROR' : item.type === 'alert' ? 'PERINGATAN' : item.type === 'success' ? 'SUKSES' : 'INFO';
-                const typeBadgeClass = item.type === 'error' ? 'badge-locked' : item.type === 'alert' ? 'badge-pledged' : item.type === 'success' ? 'badge-owned' : 'badge';
-                const timeStr = item.timestamp ? new Date(item.timestamp).toLocaleTimeString('id-ID') : '';
-                row.innerHTML = `
-                    <div style="display:flex; justify-content:space-between; align-items:center; width:100%; margin-bottom:4px;">
-                        <span class="${typeBadgeClass}" style="font-size:0.7rem; font-weight:700;">[${typeLabel}] ${item.title}</span>
-                        <small style="color:#475569; font-size:0.75rem;">${timeStr}</small>
-                    </div>
-                    <p style="margin:0; font-size:0.875rem; color:#0F172A; width:100%; word-break:break-word;">${item.message}</p>
-                `;
-                container.appendChild(row);
-            });
-            card.appendChild(container);
+    function openNotificationSettingsModal() {
+        const panel = showFlow('Notifikasi game');
+        playUiEntrance(panel, 160, 0);
+        panel.dataset.modalId = 'notification-settings-modal';
+        let settings;
+        try { settings = bridgeResult('getNotificationSettings'); }
+        catch (error) { flowText(panel, 'Pengaturan belum dapat dibuka', error.message); return; }
+        if (!settings.supported) {
+            emptyState(panel, 'Tersedia di aplikasi Android', 'Pengaturan izin dan jadwal notifikasi memakai layanan Android.');
+            return;
         }
-        panel.append(card);
+        panel.append(node('p', 'notification-note', 'Terima kabar penting saat Anda meninggalkan permainan.'));
+        const permission = node('p'); permission.setAttribute('role', 'status');
+        panel.append(permission);
+        const enable = flowButton(panel, 'Aktifkan notifikasi', () => {
+            if (settings.permissionGranted) {
+                try { persist(settings.enabled ? {enabled:false} : {...readChoices(), enabled:true}); }
+                catch (error) { feedback.textContent = error.message; }
+                return;
+            }
+            const dialog = node('dialog', 'notification-permission-dialog');
+            dialog.setAttribute('aria-labelledby', 'notification-permission-title');
+            const title = node('h2', '', 'Izin notifikasi Android'); title.id = 'notification-permission-title';
+            dialog.append(title, node('p', '', 'Android akan meminta izin agar Game Saham dapat menampilkan pemberitahuan. Jika ditolak, game tetap bisa dimainkan.'));
+            const actions = node('div', 'notification-actions');
+            const later = node('button', 'btn-secondary', 'Nanti'); later.onclick = () => dialog.close();
+            const allow = node('button', 'btn-primary', 'Lanjutkan');
+            allow.onclick = () => {
+                try {
+                    if (persist({...readChoices(), enabled:true})) bridgeResult('requestNotificationPermission');
+                    dialog.close();
+                }
+                catch (error) { feedback.textContent = error.message; dialog.close(); }
+            };
+            actions.append(later, allow); dialog.append(actions); panel.append(dialog);
+            dialog.addEventListener('close', () => { dialog.remove(); enable.focus(); }, {once:true});
+            dialog.showModal();
+        });
+        enable.className = 'btn-primary';
+        const choices = {};
+        function toggle(key, title, detail) {
+            const label = node('label', 'notification-setting-row');
+            const text = node('span'); text.append(node('strong', '', title), node('small', '', detail));
+            const input = node('input'); input.type = 'checkbox'; input.name = key; input.checked = settings[key] === true;
+            choices[key] = input; label.append(text, input); panel.append(label); return input;
+        }
+        panel.append(node('h2', 'card-title', 'Yang ingin diterima'));
+        toggle('obligations', 'Kewajiban penting', 'Margin call dan cicilan mendekati jatuh tempo.');
+        toggle('orders', 'Hasil order', 'Order pemain terisi, dibatalkan, ditolak, atau kedaluwarsa.');
+        toggle('investments', 'Investasi saya', 'IPO, aksi korporasi, deposito, dan reksa dana yang Anda ikuti.');
+        panel.append(node('h2', 'card-title', 'Suara dan jam tenang'));
+        toggle('sound', 'Bunyi notifikasi', 'Pengaturan suara Android tetap berlaku.');
+        const quiet = toggle('quiet', 'Jam tenang', 'Notifikasi tetap muncul tanpa bunyi.');
+        const times = node('div', 'notification-times');
+        function timeInput(key, title) {
+            const label = node('label', '', title); const input = node('input', 'input-field'); input.type = 'time';
+            const minutes = settings[key]; input.value = String(Math.floor(minutes / 60)).padStart(2,'0') + ':' + String(minutes % 60).padStart(2,'0');
+            choices[key] = input; label.append(input); times.append(label); return input;
+        }
+        const start = timeInput('quietStart', 'Mulai (WIB)'), end = timeInput('quietEnd', 'Selesai (WIB)');
+        quiet.onchange = () => { start.disabled = end.disabled = !quiet.checked; }; quiet.onchange();
+        panel.append(times, node('p', 'notification-note', 'Jam tenang memakai waktu nyata WIB. Waktu mulai dan selesai yang sama berarti senyap sepanjang hari. Pemberitahuan biasa digabung, paling sering satu ringkasan per 30 menit nyata. Kewajiban penting dapat muncul lebih cepat.'));
+        const feedback = node('p'); feedback.setAttribute('role', 'status'); panel.append(feedback);
+        function persist(patch) {
+            try {
+                const result = bridgeResult('updateNotificationSettings', JSON.stringify(patch));
+                settings = result; feedback.textContent = 'Pilihan tersimpan.'; updateStatus();
+                playUiAccent(feedback, settings.error ? '--warning' : '--positive');
+                requestClockSync(!document.hidden).catch(() => {});
+                return true;
+            } catch (error) { feedback.textContent = error.message; return false; }
+        }
+        function readChoices() {
+            const patch = {};
+            for (const key of ['obligations','orders','investments','sound','quiet']) patch[key] = choices[key].checked;
+            for (const key of ['quietStart','quietEnd']) {
+                if (!/^\d{2}:\d{2}$/.test(choices[key].value)) {
+                    if (patch.quiet) throw Error('Isi waktu mulai dan selesai.');
+                    patch[key] = settings[key]; continue;
+                }
+                const [hour, minute] = choices[key].value.split(':').map(Number); patch[key] = hour * 60 + minute;
+            }
+            return patch;
+        }
+        flowButton(panel, 'Simpan pilihan', () => {
+            try { persist(readChoices()); }
+            catch (error) { feedback.textContent = error.message; }
+        });
+        flowButton(panel, 'Kotak pesan', openNotificationHistoryModal);
+        flowButton(panel, 'Pengaturan izin Android', () => {
+            try { bridgeResult('openNotificationPermissionSettings'); }
+            catch (error) { feedback.textContent = error.message; }
+        });
+        panel.append(node('p', 'notification-note', 'Android dapat menunda pengiriman saat hemat baterai. Menghentikan paksa aplikasi menghentikan jadwal sampai game dibuka kembali.'));
+        function updateStatus() {
+            permission.textContent = !settings.enabled ? 'Belum diaktifkan' : settings.permissionGranted ? 'Aktif' : 'Izin Android belum diberikan';
+            enable.textContent = settings.enabled && settings.permissionGranted ? 'Nonaktifkan notifikasi'
+                    : settings.enabled ? 'Izinkan notifikasi Android' : 'Aktifkan notifikasi';
+            if (settings.error) feedback.textContent = settings.error;
+        }
+        refreshNotificationSettingsView = () => {
+            if (!panel.isConnected) return;
+            try { settings = bridgeResult('getNotificationSettings'); updateStatus(); }
+            catch (error) { feedback.textContent = error.message; }
+        };
+        updateStatus();
+    }
+    window.openNotificationSettingsModal = openNotificationSettingsModal;
+    window.refreshGameNotificationSettings = () => refreshNotificationSettingsView?.();
+    window.addEventListener('focus', window.refreshGameNotificationSettings);
+
+    function openPendingNotificationDestination() {
+        if (clockSyncRunning || clockSyncBlocked || !latestSnapshot || latestSnapshot.recoveryRequired) return;
+        if (bridge.consumeNotificationDestination?.() === 'notifications') openNotificationHistoryModal();
+    }
+    window.openPendingNotificationDestination = openPendingNotificationDestination;
+
+    function openNotificationHistoryModal() {
+        const panel = showFlow('Kotak pesan');
+        playUiEntrance(panel, 160, 0);
+        panel.dataset.modalId = 'notification-history-modal';
+        const renderEntries = (title, list, empty) => {
+            const section = node('section'); section.append(node('h2', 'card-title', title));
+            if (!list.length) section.append(node('p', 'notification-note', empty));
+            list.slice().reverse().forEach(item => {
+                const row = node('article', 'notification-history-item');
+                row.append(node('strong', '', String(item.title || 'Pemberitahuan')), node('p', '', String(item.text || item.message || '')));
+                const timestamp = Number(item.receivedAt || item.timestamp);
+                if (Number.isFinite(timestamp) && timestamp > 0) row.append(node('small', 'notification-note', new Date(timestamp).toLocaleString('id-ID', {timeZone:'Asia/Jakarta'}) + ' WIB · waktu nyata'));
+                section.append(row);
+            });
+            panel.append(section);
+        };
+        try { renderEntries('Notifikasi game', bridgeResult('getNotificationHistory').entries || [], 'Belum ada notifikasi game.'); }
+        catch (error) { flowText(panel, 'Riwayat belum dapat dibuka', error.message); }
+        renderEntries('Pesan sesi', getToastHistory(), 'Pesan yang muncul selama permainan akan tercatat di sini.');
     }
     window.openNotificationHistoryModal = openNotificationHistoryModal;
 
     let lastSavedTimeFormatted = null;
 
     function openSaveManagementModal() {
+        if (deferViewRead(openSaveManagementModal, ...arguments)) return;
         const panel = showFlow('Penyimpanan Permainan & Backup');
+        playUiEntrance(panel);
         panel.setAttribute('data-modal-id', 'save-management-modal');
         flowText(panel, 'Integritas Berkas Save', 'Sistem menggunakan mekanisme penyimpanan ganda (save utama dan backup otomatis) untuk mencegah kehilangan data.');
 
@@ -5098,14 +5435,15 @@
             saveBtn.disabled = true;
             saveBtn.textContent = 'Menyimpan berkas...';
             try {
-                if (bridge.saveGame) {
-                    const res = JSON.parse(bridge.saveGame());
-                    if (res && res.success === false) throw new Error(res.message || 'Gagal menyimpan');
-                }
+                if (!bridge.saveGame) throw new Error('Layanan penyimpanan belum tersedia.');
+                const res = JSON.parse(bridge.saveGame());
+                if (!res?.success) throw new Error(res?.message || 'Gagal menyimpan');
                 lastSavedTimeFormatted = new Date().toLocaleTimeString('id-ID');
                 showGameToast('success', 'Permainan Tersimpan!', 'Seluruh progres, saldo, dan posisi berhasil disimpan dengan aman.', 'SAVE_GAME_OK:' + Date.now());
                 refreshSnapshot();
+                playUiAccent(card);
                 setTimeout(() => {
+                    if (!panel.isConnected) return;
                     saveBtn.disabled = false;
                     saveBtn.textContent = 'Simpan Permainan Sekarang';
                     openSaveManagementModal();
@@ -5121,7 +5459,9 @@
     }
 
     function openNewGameConfirmationModal() {
+        if (deferViewRead(openNewGameConfirmationModal, ...arguments)) return;
         const panel = showFlow('Mulai Karier Baru');
+        playUiEntrance(panel, 160, 0);
         panel.setAttribute('data-modal-id', 'new-game-modal');
 
         // 1. Profil & Nama Trader
@@ -5232,7 +5572,9 @@
     }
 
     function openResearchNewsFeedModal() {
+        if (deferViewRead(openResearchNewsFeedModal, ...arguments)) return;
         const panel = showFlow('Berita Pasar & Riset Terkini');
+        playUiEntrance(panel, 160, 0);
         panel.setAttribute('data-modal-id', 'research-news-feed-modal');
         flowText(panel, 'Warta Ekonomi Simulasi', 'Catatan peristiwa dan rilis data bursa yang telah terbit resmi pada waktu permainan.');
 
@@ -5279,6 +5621,7 @@
     let orderDraft = null;
     let orderPreview = null;
     function showFlow(title, isolated = false) {
+        stopUiMotion();
         flowPanel?.disposeChart?.();
         if (!flowPanel) flowOpener = document.activeElement;
         else document.querySelectorAll('.flow-page').forEach(fp => fp.remove());
@@ -5298,6 +5641,7 @@
     function closeFlow(recovered = false) {
         if (!flowPanel && !document.querySelector('.flow-page')) return false;
         if (flowPanel && flowPanel.getAttribute('aria-label') === 'Pemulihan save diperlukan' && recovered !== true) return true;
+        stopUiMotion();
         if (flowPanel?.exitChartFullscreen?.()) return true;
         flowPanel?.disposeChart?.();
         activeDetailStock = null;
@@ -5312,6 +5656,7 @@
         if (newsReturn) { newsReturn(); return true; }
         document.querySelectorAll('body > :not(script)').forEach(el => el.inert = false);
         if (flowOpener && flowOpener.isConnected) flowOpener.focus({preventScroll:true});
+        showHomeLevelCelebration();
         return true;
     }
     function showPromptModal(title, message, defaultValue, onConfirm) {
@@ -5321,6 +5666,8 @@
         input.type = 'number';
         input.className = 'input-field';
         input.value = defaultValue;
+        input.id = 'prompt-modal-input';
+        input.setAttribute('aria-label', title || 'Nominal input');
         input.style.margin = '12px 0';
         input.setAttribute('inputmode', 'numeric');
         const errorMsg = document.createElement('p');
@@ -5349,6 +5696,13 @@
         });
     }
     function flowText(panel, label, value) {
+        const isIntro = /^(Petunjuk|Informasi|Keterangan|Penjelasan|Edukasi Mekanisme|Waktu Dunia Terpadu|Identitas & Rekam Jejak|Ketentuan Pembiayaan)$/i.test(label);
+        if (isIntro) {
+            const p = node('p', 'flow-intro', value == null ? '' : String(value));
+            p.style.cssText = 'font-size:0.84rem; color:var(--text-secondary); line-height:1.45; margin:4px 0 12px; font-weight:normal;';
+            panel.append(p);
+            return p;
+        }
         const row = node('div','data-row'); const text = value == null ? 'Belum tersedia' : String(value).replaceAll('\u2014', ' · ');
         if (text.length > 100) row.classList.add('long');
         row.append(node('span','',label),node('strong','',text)); panel.append(row); return row;
@@ -5391,7 +5745,11 @@
         let previousWidth = 0, drag = null, pinch = null, inertStates = [];
         const pointers = new Map(), buttons = [];
         const ranges = node('div', 'timeframe-buttons');
-        const tools = node('div', 'chart-tools');
+        const tools = node('div', 'chart-tools chart-primary-tools');
+        const more = node('details', 'chart-more');
+        more.append(node('summary', '', 'Lainnya'));
+        const extraTools = node('div', 'chart-tools');
+        more.append(extraTools);
         const readout = node('output', 'chart-readout');
         const plot = node('div', 'chart-plot');
         const times = node('div', 'chart-times');
@@ -5412,14 +5770,19 @@
         }
         [['R6H', '6 jam'], ['R1D', '1 hari'], ['R7D', '7 hari'], ['R30D', '30 hari']].forEach(([id, label]) =>
             button(ranges, label, () => { range = id; count = Infinity; endTime = selectedTime = null; refresh(); }, () => range === id));
-        button(tools, 'Candle', () => { type = 'candle'; render(); }, () => type === 'candle');
-        button(tools, 'Garis', () => { type = 'line'; render(); }, () => type === 'line');
-        button(tools, 'Baca harga', () => { mode = 'read'; render(); }, () => mode === 'read');
-        button(tools, 'Geser histori', () => { mode = 'pan'; render(); }, () => mode === 'pan');
-        button(tools, '− Zoom', () => zoom(1.5));
-        button(tools, '+ Zoom', () => zoom(1 / 1.5));
-        button(tools, 'Terkini', () => { endTime = selectedTime = null; render(); });
+        const typeButton = button(tools, 'Candle ⇄', () => {
+            type = type === 'candle' ? 'line' : 'candle';
+            typeButton.textContent = type === 'candle' ? 'Candle ⇄' : 'Garis ⇄';
+            render();
+        });
+        typeButton.setAttribute('aria-label', 'Ganti jenis grafik Candle atau Garis');
+        button(extraTools, 'Baca harga', () => { mode = 'read'; render(); }, () => mode === 'read');
+        button(extraTools, 'Geser histori', () => { mode = 'pan'; render(); }, () => mode === 'pan');
+        button(extraTools, '− Zoom', () => zoom(1.5));
+        button(extraTools, '+ Zoom', () => zoom(1 / 1.5));
+        button(extraTools, 'Terkini', () => { endTime = selectedTime = null; render(); });
         const fullButton = button(tools, 'Layar penuh', () => setExpanded(!expanded));
+        tools.append(more);
         function setExpanded(value) {
             expanded = value;
             wrapper.classList.toggle('chart-expanded', value);
@@ -5544,6 +5907,7 @@
 
     function openIndexDetail(index) {
         const panel = showFlow('Detail Indeks');
+        playUiEntrance(panel, 160, 0);
         panel.closest('.flow-page')?.classList.add('market-flow');
         if (!bridge.getIndexDetail) {
             flowText(panel, 'Indeks', 'Detail indeks pasar belum tersedia.'); return;
@@ -5574,7 +5938,12 @@
             details.style.marginBottom = '12px';
             details.innerHTML = `<summary style="font-weight:700; cursor:pointer; padding:4px 0;">Lihat informasi & metodologi</summary>`;
             flowText(details, 'Sumber', detail.sourceLabel);
-            flowText(details, 'Metode', detail.method);
+            const methodMap = {
+                'MARKET_CAP_WEIGHTED': 'Bobot Kapitalisasi Pasar (Free-Float Adjusted)',
+                'PRICE_WEIGHTED': 'Bobot Rata-rata Harga Saham',
+                'EQUAL_WEIGHTED': 'Bobot Rata-rata Sama (Equal-Weighted)'
+            };
+            flowText(details, 'Metode', methodMap[detail.method] || detail.method);
             flowText(details, 'Periode berlaku', detail.validFrom);
             flowText(details, 'Batas', detail.limitations);
             if (!detail.historyAvailable) flowText(details, 'Grafik', 'Histori indeks belum tersedia; tidak menampilkan grafik contoh.');
@@ -5627,15 +5996,20 @@
                 starTopBtn.type = 'button';
                 starTopBtn.className = 'watchlist-star-header-btn';
                 starTopBtn.setAttribute('aria-label', stock.isWatchlist ? 'Hapus dari watchlist' : 'Tambah ke watchlist');
+                starTopBtn.setAttribute('aria-pressed', String(Boolean(stock.isWatchlist)));
                 starTopBtn.style.cssText = 'background:none; border:none; font-size:1.6rem; color:var(--gold); cursor:pointer; padding:2px 8px; line-height:1; flex-shrink:0; margin-left:auto;';
                 starTopBtn.innerHTML = stock.isWatchlist ? '★' : '☆';
                 starTopBtn.onclick = () => {
                     try {
                         const result = JSON.parse(bridge.toggleWatchlist(stock.id));
+                        if (!result.success) throw new Error(result.message || 'Pantauan belum dapat diperbarui.');
                         stock.isWatchlist = result.inWatchlist;
                         starTopBtn.innerHTML = stock.isWatchlist ? '★' : '☆';
+                        starTopBtn.setAttribute('aria-pressed', String(Boolean(stock.isWatchlist)));
+                        starTopBtn.setAttribute('aria-label', stock.isWatchlist ? 'Hapus dari watchlist' : 'Tambah ke watchlist');
+                        playUiAccent(starTopBtn);
                         loadStocks();
-                    } catch (e) {}
+                    } catch (e) { showGameToast('info', 'Pantauan belum diperbarui', e.message); }
                 };
                 flowHeader.appendChild(starTopBtn);
             }
@@ -5937,20 +6311,26 @@
 
         dock.append(btnSell, btnBuy);
         panel.appendChild(dock);
+        playUiEntrance(panel, 160, 0);
     }
     function showOrderReview(preview, draft) {
+        const reviewedInstrument = selectedInstrument;
         closeOrderTicket();
         orderDraft = draft; orderPreview = preview;
         const reviewCreatedTime = Date.now();
         const panel = showFlow('Tinjau order', true);
+        panel.closest('.flow-page').classList.add('order-review-sheet');
+        playUiEntrance(panel.closest('.flow-page'), 200);
         flowText(panel, 'Akun', preview.accountName);
         flowText(panel, 'Instrumen', `${draft.instrumentId} · ${preview.currency}`);
         flowText(panel, 'Order', `${draft.side === 'BUY' ? 'Beli' : 'Jual'} · ${draft.type} · ${draft.quantity} saham`);
+        flowText(panel, 'Berlaku', draft.type === 'MARKET' ? 'Langsung' : 'Sampai dibatalkan');
         flowText(panel, 'Harga / pemicu', `${draft.limitPrice || draft.triggerPrice || 'Market sesuai likuiditas'} ${preview.currency} per saham`);
-        flowText(panel, 'Estimasi fill / sisa', `${preview.estimatedFillQuantity} / ${preview.remainingQuantity} saham`);
-        flowText(panel, 'Harga rata-rata / slippage', `${preview.estimatedVwap == null ? 'Tidak ada fill' : Number(preview.estimatedVwap).toLocaleString('id-ID',{maximumFractionDigits:4})} / ${preview.slippagePercent == null ? 'Belum tersedia' : Number(preview.slippagePercent).toLocaleString('id-ID',{maximumFractionDigits:3})+'%'}`);
-        flowText(panel, 'Estimasi fee', preview.estimatedFee);
-        flowText(panel, draft.leverageMultiplier ? 'Total pembelian & fee' : 'Estimasi dampak kas', preview.estimatedCashImpact);
+        const execution = node('details', 'order-execution-details'); execution.append(node('summary', '', 'Rincian eksekusi')); panel.append(execution);
+        flowText(execution, 'Estimasi fill / sisa', `${preview.estimatedFillQuantity} / ${preview.remainingQuantity} saham`);
+        flowText(execution, 'Harga rata-rata / slippage', `${preview.estimatedVwap == null ? 'Tidak ada fill' : Number(preview.estimatedVwap).toLocaleString('id-ID',{maximumFractionDigits:4})} / ${preview.slippagePercent == null ? 'Belum tersedia' : Number(preview.slippagePercent).toLocaleString('id-ID',{maximumFractionDigits:3})+'%'}`);
+        flowText(execution, 'Biaya jika terisi sekarang', preview.estimatedFee);
+        flowText(execution, 'Estimasi dampak kas sekarang', preview.estimatedCashImpact);
         if (draft.leverageMultiplier) {
             flowText(panel, 'Leverage', `${draft.leverageMultiplier}x`);
             flowText(panel, 'Modal sendiri', formatMoney(preview.ownCashRaw, preview.currency));
@@ -5958,16 +6338,37 @@
             flowText(panel, 'Bunga harian game', '0,02% dari pokok utang');
         } else flowText(panel, 'Kas diperlukan', preview.requiredCash);
         flowText(panel, 'Kas tersedia', preview.availableCash);
-        flowText(panel, 'Batas', preview.warning);
-        flowButton(panel, 'Kirim order', event => {
+        flowText(execution, 'Batas', preview.warning);
+        const reviewActions = node('div', 'order-review-actions'); panel.append(reviewActions);
+        flowButton(reviewActions, 'Ubah', async () => {
+            if (!reviewedInstrument) return;
+            closeFlow();
+            await openOrderTicket(reviewedInstrument, draft.side, draft.limitPrice || draft.triggerPrice);
+            if (selectedInstrument?.id !== reviewedInstrument.id) return;
+            inputOrderQty.value = draft.quantity / reviewedInstrument.lotSize;
+            document.querySelector(`input[name="order-type"][value="${draft.type}"]`).checked = true;
+            updateOrderEstimate();
+            if (draft.leverageMultiplier) { leverageSelect.value = draft.leverageMultiplier; updateOrderEstimate(); }
+        });
+        flowButton(reviewActions, 'Kirim order', async event => {
             if (Date.now() > reviewCreatedTime + 300000) {
                 flowText(panel, 'Estimasi kedaluwarsa', 'Kembali ke tiket untuk meninjau ulang.'); return;
             }
-            event.currentTarget.disabled = true; event.currentTarget.textContent = 'Memproses';
+            const submitButton = event.currentTarget;
+            const visibilityVersion = uiVisibilityVersion;
+            submitButton.disabled = true; submitButton.textContent = 'Mengirim order…';
             activeRequestId = draft.requestId;
             try {
+                await paintPendingState();
+                if (clockSyncRunning) await clockSyncPromise;
+                if (!submitButton.isConnected) return;
+                if (document.hidden || visibilityVersion !== uiVisibilityVersion) {
+                    submitButton.disabled = false;
+                    submitButton.textContent = 'Kirim order';
+                    return;
+                }
                 const result = JSON.parse(bridge.submitOrder(JSON.stringify(draft)));
-                showOrderReceipt(result);
+                showOrderReceipt(result, true);
                 refreshSnapshot();
                 const filledShares = (result.filledQuantity != null) ? result.filledQuantity : draft.quantity;
                 if (result.status === 'FILLED') {
@@ -5984,12 +6385,13 @@
                     showGameToast('info', 'Order Dibatalkan', result.message || 'Pesanan dibatalkan.', 'ORDER_CANCEL:' + draft.requestId);
                 }
             } catch (error) {
+                if (!submitButton.isConnected) return;
                 showOrderReceipt({success:false, status:'UNKNOWN', message:'Status belum terkonfirmasi. Periksa status dengan ID yang sama.'});
                 showGameToast('info', 'Status Order Belum Terkonfirmasi', error.message, 'ORDER_ERR:' + draft.requestId);
             }
         });
     }
-    function showOrderReceipt(result) {
+    function showOrderReceipt(result, emphasize = false) {
         activeReceiptRequestId = activeRequestId;
         const panel = showFlow('Status order', true);
         panel.setAttribute('data-receipt-request-id', activeRequestId);
@@ -5997,6 +6399,7 @@
         const statusLabel = formatOrderStatus(result.status || 'DITOLAK');
         const statusRow = flowText(panel, 'Status', statusLabel);
         statusRow.querySelector('strong')?.setAttribute('data-status', result.status || 'DITOLAK');
+        if (emphasize) highlightOrderStatus(statusRow, result.status);
         flowText(panel, 'Instrumen / mata uang', `${result.instrumentId || (orderDraft && orderDraft.instrumentId) || '-'} / ${result.currency || orderPreview && orderPreview.currency || '-'}`);
         flowText(panel, 'Pesan', result.message || 'Status dari domain');
         if (result.status === 'CANCELLED') flowText(panel, 'Sisa dibatalkan', `${result.cancelledQuantity ?? result.remainingQuantity ?? 0} saham belum terisi; fill sebelumnya tetap tercatat.`);
@@ -6018,13 +6421,17 @@
                 }
             });
         }
-        if (bridge.getOrderStatus) flowButton(panel, 'Periksa status', () => showOrderReceipt(JSON.parse(bridge.getOrderStatus(activeRequestId))));
+        if (bridge.getOrderStatus) flowButton(panel, 'Periksa status', () => {
+            const previous = statusRow.querySelector('strong')?.dataset.status;
+            const latest = JSON.parse(bridge.getOrderStatus(activeRequestId));
+            showOrderReceipt(latest, previous !== latest.status);
+        });
         if (bridge.cancelOrder && ['OPEN','PARTIALLY_FILLED','PENDING_TRIGGER'].includes(result.status)) {
             flowButton(panel, 'Batalkan sisa', () => {
                 if (window.confirm(`Batalkan hanya sisa ${result.remainingQuantity} saham?`)) {
                     try {
                         const cancelRes = JSON.parse(bridge.cancelOrder(activeRequestId));
-                        showOrderReceipt(cancelRes);
+                        showOrderReceipt(cancelRes, cancelRes.success && cancelRes.status === 'CANCELLED');
                         refreshSnapshot();
                         if (cancelRes.success) {
                             const isSell = (orderDraft && orderDraft.side === 'SELL') || cancelRes.side === 'SELL' || result.side === 'SELL';
@@ -6068,7 +6475,8 @@
         const label=node('label','','Jumlah saham'); label.htmlFor='corporate-shares';
         const input=node('input','input-field'); input.id='corporate-shares'; input.type='number'; input.min='1'; input.step='1'; input.value='1';
         const status=node('p'); status.setAttribute('role','status'); panel.append(label,input,status);
-        const review=flowButton(panel,'Tinjau partisipasi',()=>{
+        const review=flowButton(panel,'Tinjau partisipasi',function reviewParticipation() {
+            if (deferViewRead(reviewParticipation)) return;
             try {
                 const request={action:'preview',offerId:offer.id || offer.offerId,shares:Number(input.value)};
                 const quote=bridgeResult('corporateOfferAction',JSON.stringify(request));
@@ -6091,7 +6499,11 @@
         });
     }
 
-    function openCorporateActionModal() {
+    async function openCorporateActionModal(highlightAgendaId) {
+        if (clockSyncRunning) {
+            try { await clockSyncPromise; }
+            catch (error) { return; }
+        }
         const panel = showFlow('Aksi Korporasi & Voting RUPS');
         flowText(panel, 'Aksi Korporasi', 'Jadwal dividen, pemecahan saham, dan hak suara RUPS.');
 
@@ -6174,7 +6586,7 @@
                                     try {
                                         const res = JSON.parse(bridge.castShareholderVote(JSON.stringify({ agendaId: ag.id, choice: opt.choice })));
                                         if (!res.success) throw new Error(res.message);
-                                        openCorporateActionModal();
+                                        openCorporateActionModal(String(ag.id));
                                     } catch (err) { voteError.textContent = 'Gagal voting: ' + err.message; }
                                 };
                                 btnGroup.append(btn);
@@ -6187,6 +6599,11 @@
             } catch (e) { flowText(voteSection, 'Gagal memuat agenda', e.message); }
         }
         panel.append(voteSection);
+        if (typeof highlightAgendaId === 'string') {
+            playUiAccent(voteSection.querySelector(`[data-agenda-id="${CSS.escape(highlightAgendaId)}"]`));
+        } else {
+            playUiEntrance(panel, 160, 0);
+        }
     }
 
     function appendIpoTimeline(panel, ipo) {
@@ -6245,6 +6662,7 @@
         });
         orderCard.append(grid);
         panel.append(orderCard);
+        if (s.status === 'ALLOTTED' && Number(s.allottedLots) > 0) playUiAccent(orderCard, '--warning', 530);
 
         appendIpoTimeline(panel, s);
 
@@ -6285,6 +6703,56 @@
         panel.classList.add('ipo-offering-detail');
         panel.append(createIssuerLogo(ipo), node('h2', '', ipo.companyName), node('p', 'ipo-offering-price', ipo.offeringPrice));
         appendIpoTimeline(panel, ipo);
+
+        // UI18: 4 Tab Informasi e-IPO (Profil, Keuangan, Risiko, Rencana IPO)
+        const ipoTabNav = document.createElement('div');
+        ipoTabNav.style.cssText = 'display:flex; gap:6px; margin:14px 0 10px; overflow-x:auto; padding-bottom:4px;';
+        const ipoTabs = [
+            { id: 'profil', label: 'Profil Perusahaan' },
+            { id: 'keuangan', label: 'Keuangan' },
+            { id: 'risiko', label: 'Faktor Risiko' },
+            { id: 'rencana', label: 'Rencana Dana' }
+        ];
+        const ipoTabContent = document.createElement('div');
+        ipoTabContent.className = 'card';
+        ipoTabContent.style.marginBottom = '12px';
+
+        function renderIpoTab(tabId) {
+            ipoTabNav.querySelectorAll('.subtab-pill').forEach(btn => {
+                const isActive = btn.dataset.tabId === tabId;
+                btn.classList.toggle('active', isActive);
+                btn.setAttribute('aria-pressed', String(isActive));
+            });
+            ipoTabContent.replaceChildren();
+            if (tabId === 'profil') {
+                flowText(ipoTabContent, 'Nama Emiten', ipo.companyName);
+                flowText(ipoTabContent, 'Sektor Bisnis', ipo.sector);
+                flowText(ipoTabContent, 'Penjamin Emisi (Underwriter)', ipo.underwriter);
+                flowText(ipoTabContent, 'Saham Ditawarkan', ipo.sharesOffered == null ? null : `${Number(ipo.sharesOffered).toLocaleString('id-ID')} lembar`);
+                flowText(ipoTabContent, 'Porsi Saham Publik', ipo.publicPortion);
+            } else if (tabId === 'keuangan') {
+                flowText(ipoTabContent, 'Laporan Keuangan', 'Ringkasan prospektus awal penawaran umum.');
+                flowText(ipoTabContent, 'Aset Sebelum IPO', formatMoney(ipo.totalAssets, ipo.currency));
+                flowText(ipoTabContent, 'Liabilitas Sebelum IPO', formatMoney(ipo.totalLiabilities, ipo.currency));
+                flowText(ipoTabContent, 'Laba Bersih Terakhir', formatMoney(ipo.netProfit, ipo.currency));
+            } else if (tabId === 'risiko') {
+                flowText(ipoTabContent, 'Risiko Pasar & Bisnis', 'Fluktuasi harga saham, siklus makroekonomi, dan likuiditas perdagangan perdana bursa.');
+                flowText(ipoTabContent, 'Kebijakan Stabilisasi', ipo.stabilizationPolicy);
+            } else if (tabId === 'rencana') {
+                flowText(ipoTabContent, 'Alokasi Dana IPO', ipo.useOfProceeds);
+            }
+        }
+
+        ipoTabs.forEach((t, i) => {
+            const btn = node('button', `subtab-pill ${i === 0 ? 'active' : ''}`, t.label);
+            btn.type = 'button';
+            btn.dataset.tabId = t.id;
+            btn.setAttribute('aria-pressed', String(i === 0));
+            btn.onclick = () => renderIpoTab(t.id);
+            ipoTabNav.appendChild(btn);
+        });
+        panel.append(ipoTabNav, ipoTabContent);
+        renderIpoTab('profil');
         try {
             const subscriptions = bridge.getMyIpoSubscriptions ? JSON.parse(bridge.getMyIpoSubscriptions()) : [];
             subscriptions.filter(sub => sub.ipoId === ipo.id).forEach(sub => {
@@ -6317,6 +6785,7 @@
     }
 
     function openIpoOrderModal(ipo) {
+        if (deferViewRead(openIpoOrderModal, ...arguments)) return;
         const panel = showFlow(`Pesan e-IPO · ${ipo.ticker}`);
         
         const card = node('section', 'card');
@@ -6347,6 +6816,9 @@
         lotLabel.style.cssText = 'font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 4px; display: block;';
         
         const lotInput = node('input', 'input-field');
+        lotInput.id = 'ipo-order-lots';
+        lotLabel.htmlFor = lotInput.id;
+        lotInput.setAttribute('aria-label', `Jumlah lot pemesanan IPO ${ipo.ticker}`);
         lotInput.type = 'number';
         lotInput.min = '1';
         lotInput.value = '10';
@@ -6385,7 +6857,7 @@
                 refreshSnapshot();
                 showGameToast('success', 'Pemesanan Berhasil', `Pemesanan ${lots} lot ${ipo.ticker} berhasil dicatat.`);
                 closeFlow();
-                openIpoCenter();
+                openIpoCenter(res.subscriptionId);
             } catch(e) {
                 submitBtn.disabled = false;
                 submitBtn.textContent = 'Konfirmasi Pesan Saham e-IPO';
@@ -6397,11 +6869,11 @@
         panel.append(formCard);
     }
 
-    function openIpoCenter() {
+    function openIpoCenter(highlightSubscriptionId) {
         const panel = showFlow('e-IPO');
         if (clockSyncRunning) {
             flowText(panel, 'IPO', 'Menyelaraskan progres…');
-            clockSyncPromise.then(() => { if (panel.isConnected) openIpoCenter(); })
+            clockSyncPromise.then(() => { if (panel.isConnected) openIpoCenter(highlightSubscriptionId); })
                 .catch(error => { if (panel.isConnected) flowText(panel, 'Belum terselaraskan', error.message); });
             return;
         }
@@ -6415,25 +6887,27 @@
                     mySection.style.cssText = 'margin-bottom:18px; border-left:4px solid var(--teal); padding:14px 16px;';
                     mySection.append(node('h2', 'card-title', 'Pesanan IPO Saya'));
                     subs.forEach(s => {
-                        const row = node('button', 'data-row');
+                        const row = node('button', 'card ipo-order-card');
                         row.type = 'button';
+                        if (s.id === highlightSubscriptionId) row.dataset.latestSubscription = 'true';
                         row.setAttribute('aria-label', 'Lihat pesanan ' + s.ticker);
-                        row.style.cssText = 'display:flex; width:100%; justify-content:space-between; align-items:center; padding:12px 0; border:0; border-bottom:1px solid var(--border); background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer;';
+                        row.style.cssText = 'display:flex; width:100%; justify-content:space-between; align-items:center; gap:12px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; margin-bottom:8px; background:var(--surface-raised); color:inherit; font:inherit; text-align:left; cursor:pointer; box-sizing:border-box;';
                         const isCancelled = s.status === 'CANCELLED';
                         const isAllotted = s.status === 'ALLOTTED';
                         const statusColor = isCancelled ? 'var(--negative)' : isAllotted ? 'var(--positive)' : 'var(--border-focus)';
                         
                         row.innerHTML = `
-                            <div>
-                                <strong style="font-size:0.95rem; color:#FFF;">${s.ticker} · ${s.orderedLots} lot</strong>
-                                <p style="font-size:0.75rem; color:var(--text-muted); margin:2px 0 0 0;">Tertahan: ${s.heldMoney} · <span style="color:${statusColor}; font-weight:700;">${s.statusLabel || s.status}</span></p>
+                            <div style="min-width:0; flex:1;">
+                                <strong style="font-size:0.95rem; color:#FFF; display:block; overflow-wrap:break-word;">${s.ticker} · ${s.orderedLots} lot</strong>
+                                <p style="font-size:0.75rem; color:var(--text-muted); margin:3px 0 0 0;">Tertahan: ${s.heldMoney} · <span style="color:${statusColor}; font-weight:700;">${s.statusLabel || s.status}</span></p>
                             </div>
-                            <span class="subtab-pill" style="font-size:0.75rem; padding:4px 10px; color:var(--teal); border-color:var(--teal);">Detail ↗</span>
+                            <span style="font-size:0.78rem; font-weight:700; padding:6px 12px; color:var(--teal); border:1px solid var(--teal); border-radius:8px; white-space:nowrap; flex-shrink:0;">Detail ↗</span>
                         `;
                         row.onclick = () => openIpoSubscriptionDetail(s);
                         mySection.append(row);
                     });
                     panel.append(mySection);
+                    playUiAccent(mySection.querySelector('[data-latest-subscription]'), '--warning');
                 }
             } catch (e) {}
         }
@@ -6546,8 +7020,9 @@
     }
 
     function openMultiAssets() {
+        if (deferViewRead(openMultiAssets, ...arguments)) return;
         const panel = showFlow('Katalog Multi-Aset');
-        flowText(panel, 'Informasi', 'Diversifikasi kas portofolio Anda ke instrumen Obligasi Negara & Emas Murni.');
+        flowText(panel, 'Informasi', 'Diversifikasi kas portofolio Anda ke instrumen Obligasi Negara, Emas Murni, Bitcoin, dan Ethereum.');
 
         if (!bridge.getMultiAssets) {
             flowText(panel, 'Multi-aset', 'Katalog multi-aset belum dapat dimuat.'); return;
@@ -6584,7 +7059,8 @@
                     `;
                     card.append(grid);
                     flowText(card, 'Kepemilikan portofolio', `${b.quantity} unit (Nilai pasar: ${b.marketValue})`);
-                    flowText(card, 'Status perdagangan', `${b.status} · Fee 0.1% · ${b.note || 'Kupon sesuai waktu kepemilikan'}`);
+                    const cleanNote = b.note ? b.note.replace(/Fee\s*0[.,]1%?\s*·?\s*/gi, '').trim() : 'Kupon berjalan sesuai masa kepemilikan';
+                    flowText(card, 'Status perdagangan', `${b.status} · Biaya transaksi: 0,1% · ${cleanNote || 'Kupon berjalan sesuai masa kepemilikan'}`);
                     
                     const btnRow = node('div');
                     btnRow.style.cssText = 'display:flex; gap:10px; margin-top:12px;';
@@ -6605,11 +7081,11 @@
             commSection.className = 'card';
             const commTitle = document.createElement('h2');
             commTitle.className = 'card-title';
-            commTitle.textContent = 'Komoditas fisik (Gold/Commodity)';
+            commTitle.textContent = 'Komoditas Fisik & Aset Kripto (Gold, BTC, ETH)';
             commSection.append(commTitle);
 
             if (!data.commodities || !data.commodities.length) {
-                flowText(commSection, 'Komoditas', 'Belum ada komoditas terdaftar.');
+                flowText(commSection, 'Komoditas & Kripto', 'Belum ada aset terdaftar.');
             } else {
                 data.commodities.forEach(c => {
                     const card = document.createElement('article');
@@ -6619,10 +7095,10 @@
                     card.append(h);
                     flowText(card, 'Harga spot per unit', `${c.spotPrice} / ${c.unit}`);
                     flowText(card, 'Kepemilikan portofolio', `${c.quantity} unit (Nilai pasar: ${c.marketValue})`);
-                    flowText(card, 'Unit', 'Kepemilikan emas dalam game, tanpa pengiriman fisik.');
+                    flowText(card, 'Unit', `Kepemilikan ${c.name || c.ticker} dalam game, tanpa pengiriman fisik.`);
                     flowText(card, 'Status perdagangan', `${c.status} · ${c.note}`);
-                    flowButton(card,'Beli emas',()=>openMultiAssetOrder(c,true));
-                    flowButton(card,'Jual emas',()=>openMultiAssetOrder(c,false));
+                    flowButton(card, `Beli ${c.ticker || 'Aset'}`, () => openMultiAssetOrder(c, true));
+                    flowButton(card, `Jual ${c.ticker || 'Aset'}`, () => openMultiAssetOrder(c, false));
                     commSection.append(card);
                 });
             }
@@ -6662,9 +7138,11 @@
                             btnWithdraw.className = d.isMatured ? 'btn-primary' : 'btn-secondary';
                             btnWithdraw.style.marginTop = '6px';
                             btnWithdraw.textContent = d.isMatured ? 'Cairkan Pokok & Bunga' : 'Tarik Dini (Seluruh bunga hangus)';
-                            btnWithdraw.onclick = () => {
+                            btnWithdraw.onclick = async () => {
                                 if (!d.isMatured && !confirm('Jika dicairkan sebelum jatuh tempo, seluruh bunga yang sudah terakru hangus. Pokok deposito tetap kembali. Lanjutkan penarikan?')) return;
+                                btnWithdraw.disabled = true;
                                 try {
+                                    if (clockSyncRunning) await clockSyncPromise;
                                     const res = JSON.parse(bridge.withdrawTimeDeposit(JSON.stringify({ depositId: d.id })));
                                     if (res.success) {
                                         alert('Pencairan deposito berhasil diproses ke saldo kas IDR Anda.');
@@ -6674,6 +7152,7 @@
                                         alert('Gagal mencairkan: ' + res.message);
                                     }
                                 } catch (err) { alert('Galat penarikan: ' + err.message); }
+                                finally { btnWithdraw.disabled = false; }
                             };
                             dCard.append(btnWithdraw);
                             depSection.append(dCard);
@@ -6740,7 +7219,7 @@
         } catch (e) { flowText(panel, 'Gagal memuat katalog multi-aset', e.message); }
     }
 
-    function openFundBuilder() {
+    function openFundBuilder(highlightPlanId) {
         const panel = showFlow('Fund Builder & alokasi portofolio');
         flowText(panel, 'Konsep', 'Rancang portofolio terdiversifikasi. Menyimpan alokasi target tanpa mutasi saldo fisik. Eksekusi rebalancing menerbitkan order penyeimbang secara atomik.');
 
@@ -6837,7 +7316,7 @@
                     };
                     const res = JSON.parse(bridge.saveFundPlan(JSON.stringify(payload)));
                     if (!res.success) throw new Error(res.message);
-                    openFundBuilder();
+                    openFundBuilder(planId);
                 } catch (err) {
                     saveAlert.textContent = 'Gagal menyimpan rencana: ' + err.message;
                     saveAlert.style.color = 'var(--negative)';
@@ -6884,6 +7363,7 @@
                                 if (!res.success) throw new Error(res.message);
                                 rebalResult.textContent = `${res.message} · Status rencana: ${res.planStatus}`;
                                 rebalResult.style.color = 'var(--positive)';
+                                playUiAccent(rebalResult);
                                 refreshSnapshot();
                             } catch (err) {
                                 rebalResult.textContent = 'Eksekusi gagal: ' + err.message;
@@ -6896,12 +7376,16 @@
                 });
             }
             panel.append(plansSection);
+            if (typeof highlightPlanId === 'string') {
+                playUiAccent(plansSection.querySelector(`[data-plan-id="${CSS.escape(highlightPlanId)}"]`));
+            }
 
         } catch (e) { flowText(panel, 'Gagal memuat Fund Builder', e.message); }
     }
 
     function openClientReports() {
         const panel = showFlow('Laporan klien & fee mandat');
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Transparansi', 'Rekapitulasi akun mandat klien institusi/individu. Management fee tahunan dan performance fee dihitung terhadap High-Water Mark.');
 
         if (!bridge.getClientReports) {
@@ -6949,6 +7433,7 @@
     }
 
     function openStressTestModal() {
+        if (deferViewRead(openStressTestModal, ...arguments)) return;
         const panel = showFlow('Uji stres portofolio makro');
         flowText(panel, 'Metodologi', 'Simulasi skenario goncangan pasar ekstrem terhadap portofolio. Memproyeksikan potensi penurunan nilai, risiko margin call, dan kecukupan modal.');
 
@@ -6996,6 +7481,7 @@
 
     let currentLabSandboxId = null;
     function openStrategyLabModal() {
+        if (deferViewRead(openStrategyLabModal, ...arguments)) return;
         const panel=showFlow('Lab strategi & replay keputusan');
         panel.append(node('p','notice','Eksperimen memakai salinan akun terpisah. Transaksi lab tidak mengubah permainan utama.'));
         try {
@@ -7063,6 +7549,7 @@
     }
 
     function openHistoricalReplayModal() {
+        if (deferViewRead(openHistoricalReplayModal, ...arguments)) return;
         const panel = showFlow('Replay Historis');
         const card = node('section', 'card');
         card.append(node('h2', 'card-title', 'Mode Replay Dialihkan'));
@@ -7075,7 +7562,9 @@
     }
 
     function openConsolidatedWealthModal() {
+        if (deferViewRead(openConsolidatedWealthModal, ...arguments)) return;
         const panel = showFlow('Kekayaan Bersih Konsolidasi');
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Perhitungan kekayaan', 'Total kekayaan = Aset pribadi + Nilai ekuitas anak usaha + Koleksi mewah − Liabilitas (utang margin & pinjaman).');
 
         if (!bridge.getConsolidatedWealth) {
@@ -7126,10 +7615,12 @@
     }
 
     function openMyMutualFundsModal() {
+        if (deferViewRead(openMyMutualFundsModal, ...arguments)) return;
         openMutualFundsMarketModal();
     }
 
     function openMutualFundsMarketModal() {
+        if (deferViewRead(openMutualFundsMarketModal, ...arguments)) return;
         const panel = showFlow('Pasar Reksa Dana');
         flowText(panel, 'Jadwal Transaksi', 'Cutoff transaksi pukul 16:00 WIB. Valuasi harga unit mengikuti NAB harian.');
 
@@ -7155,7 +7646,7 @@
 
                 flowText(card, 'Manajer Investasi', f.managerName);
                 flowText(card, 'Tingkat risiko', f.riskLevel);
-                flowText(card, 'NAB per unit', `Rp ${f.navPerUnit}`);
+                flowText(card, 'NAB per unit', formatNav(f.navPerUnit));
                 flowText(card, 'Total dana kelolaan (AUM)', f.totalAum);
                 flowText(card, 'Unit saya miliki', `${f.myUnits} unit (${f.myHoldingsValue})`);
                 flowText(card, 'Biaya beli / jual', `${f.entryFee} / ${f.exitFee}`);
@@ -7202,8 +7693,9 @@
     }
 
     function openSubscribeFundModal(fund) {
+        if (deferViewRead(openSubscribeFundModal, ...arguments)) return;
         const panel = showFlow(`Beli unit · ${fund.name}`);
-        flowText(panel, 'NAB acuan', `Rp ${fund.navPerUnit} per unit (Entry fee: 0.1%)`);
+        flowText(panel, 'NAB acuan', `${formatNav(fund.navPerUnit)} per unit (Entry fee: 0.1%)`);
 
         const amtLabel = document.createElement('label');
         amtLabel.textContent = 'Nominal pembelian (IDR, minimal Rp 10.000)';
@@ -7221,6 +7713,7 @@
         buyBtn.textContent = 'Konfirmasi Pembelian Unit';
 
         const statusMsg = document.createElement('p');
+        statusMsg.setAttribute('role', 'status');
         statusMsg.style.margin = '8px 0';
 
         const subscriptionId = generateSafeId('FUND-SUB');
@@ -7233,6 +7726,7 @@
                 if (!res.success) throw new Error(res.message);
                 statusMsg.textContent = res.message;
                 statusMsg.style.color = 'var(--positive)';
+                playUiAccent(statusMsg, '--warning');
                 refreshSnapshot();
                 flowButton(panel, 'Lihat antrean reksa dana', () => openMutualFundsMarketModal());
             } catch (err) {
@@ -7245,6 +7739,7 @@
     }
 
     function openRedeemFundModal(fund) {
+        if (deferViewRead(openRedeemFundModal, ...arguments)) return;
         const panel = showFlow(`Cairkan unit · ${fund.name}`);
         flowText(panel, 'Unit dimiliki', `${fund.myUnits} unit (${fund.myHoldingsValue})`);
         flowText(panel, 'Biaya pencairan', 'Exit fee: 0.1%');
@@ -7264,6 +7759,7 @@
         redBtn.textContent = 'Konfirmasi Pencairan Unit';
 
         const statusMsg = document.createElement('p');
+        statusMsg.setAttribute('role', 'status');
         statusMsg.style.margin = '8px 0';
 
         const redemptionId = generateSafeId('FUND-RED');
@@ -7276,6 +7772,7 @@
                 if (!res.success) throw new Error(res.message);
                 statusMsg.textContent = res.message;
                 statusMsg.style.color = 'var(--positive)';
+                playUiAccent(statusMsg, '--warning');
                 refreshSnapshot();
                 flowButton(panel, 'Lihat antrean reksa dana', () => openMutualFundsMarketModal());
             } catch (err) {
@@ -7288,6 +7785,7 @@
     }
 
     function openLoansModal() {
+        if (deferViewRead(openLoansModal, ...arguments)) return;
         const panel = showFlow('Utang & Pinjaman Tenor');
         let loanRateText = 'bunga harian kompetitif mengikuti siklus pasar';
         if (bridge.getMacroAndSynthesisState) {
@@ -7327,7 +7825,7 @@
                     card.style.marginTop = '10px';
 
                     const h = document.createElement('h3');
-                    h.textContent = `${l.productId === 'LOAN-PERS-01' ? 'Pinjaman Pribadi Multiguna' : 'Kredit Modal Kerja Usaha'} (#${l.id})`;
+                    h.textContent = `${({'LOAN-PERS-01': 'Pinjaman Pribadi Multiguna', 'LOAN-PERS-02': 'Pembiayaan Tunai Personal', 'LOAN-CORP-01': 'Kredit Modal Kerja Usaha'})[l.productId] || 'Pinjaman'} (#${l.id})`;
                     card.append(h);
 
                     flowText(card, 'Status', l.status);
@@ -7395,7 +7893,9 @@
     }
 
     function openDisburseLoanModal(defaultProductId, companyId = null) {
+        if (deferViewRead(openDisburseLoanModal, ...arguments)) return;
         const panel = showFlow('Pengajuan Fasilitas Pembiayaan');
+        playUiEntrance(panel);
         flowText(panel, 'Ketentuan Pembiayaan', 'Fasilitas pembiayaan kas modal kerja dengan suku bunga kompetitif mengacu pada kondisi makroekonomi dan provisi cair 0.5%.');
 
         const pSelectLabel = document.createElement('label');
@@ -7485,6 +7985,11 @@
                     const reviewDiv = document.createElement('div');
                     reviewDiv.className = 'card';
                     reviewDiv.style.margin = '8px 0';
+                    const ruleMap = {
+                        'ACTUAL_COMPANY_CASHFLOW_LESS_OUTSTANDING': 'Arus kas dan kemampuan bayar mencukupi',
+                        'HALF_NET_COLLECTION_VALUE': 'Batas 50% nilai wajar agunan koleksi terpenuhi'
+                    };
+                    const humanRule = ruleMap[quoteRes.eligibilityRule] || (quoteRes.eligibilityRule ? quoteRes.eligibilityRule.replace(/_/g, ' ') : 'Rekomendasi disetujui');
                     reviewDiv.innerHTML =
                         '<strong>Rincian & Rekomendasi Pembiayaan</strong><br>' +
                         'Pokok Pinjaman: ' + formatMoney(quoteRes.principalRaw) + '<br>' +
@@ -7495,7 +8000,7 @@
                         (quoteRes.dailyEstimate ? 'Estimasi Angsuran Harian: ' + quoteRes.dailyEstimate + '<br>' : '') +
                         'Denda Keterlambatan: 5% sederhana per 24 jam nyata (non-majemuk)<br>' +
                         'Agunan: ' + (quoteRes.collateralId ? 'Agunan Koleksi (' + quoteRes.collateralId + ')' : 'Tanpa Agunan') + '<br>' +
-                        'Aturan kelayakan: ' + (quoteRes.eligibilityRule || 'Rekomendasi disetujui');
+                        'Dasar kelayakan: ' + humanRule;
                     statusMsg.append(reviewDiv);
 
                     const confirmBtn = document.createElement('button');
@@ -7540,6 +8045,7 @@
     }
 
     function openPayInstallmentModal(loan) {
+        if (deferViewRead(openPayInstallmentModal, ...arguments)) return;
         const panel = showFlow(`Bayar cicilan · #${loan.id}`);
         flowText(panel, 'Sisa pokok utang', loan.remainingPrincipal);
         flowText(panel, 'Bunga + penalti tertunggak', `${loan.accruedInterest} + ${loan.accruedPenalty}`);
@@ -7561,6 +8067,7 @@
         payBtn.textContent = 'Setor Pembayaran Cicilan';
 
         const statusMsg = document.createElement('p');
+        statusMsg.setAttribute('role', 'status');
         statusMsg.style.margin = '8px 0';
 
         const paymentRequestId = generateSafeId('LOAN-PAY');
@@ -7575,8 +8082,9 @@
                 amtInput.disabled = true;
                 statusMsg.textContent = res.message;
                 statusMsg.style.color = 'var(--positive)';
+                playUiAccent(statusMsg);
                 refreshSnapshot();
-                setTimeout(() => { closeFlow(); openLoansModal(); }, 600);
+                setTimeout(() => { if (panel.isConnected) { closeFlow(); openLoansModal(); } }, 600);
             } catch (err) {
                 statusMsg.textContent = 'Pembayaran gagal: ' + err.message;
                 statusMsg.style.color = 'var(--negative)';
@@ -7586,7 +8094,8 @@
         panel.append(amtLabel, amtInput, payBtn, statusMsg);
     }
 
-    function openPeriodicMissionsModal(activeTab = 'DAILY') {
+    function openPeriodicMissionsModal(activeTab = 'DAILY', claimedMissionId = null) {
+        if (deferViewRead(openPeriodicMissionsModal, ...arguments)) return;
         if (!['DAILY', 'WEEKLY', 'CAREER'].includes(activeTab)) activeTab = 'DAILY';
         const panel = showFlow('Pusat Misi & Target');
         flowText(panel, 'Pusat Misi Terpadu', 'Selesaikan target harian, mingguan, dan misi karier untuk memperoleh hadiah modal kas dan reputasi.');
@@ -7633,6 +8142,7 @@
                 sorted.forEach(m => {
                     const card = document.createElement('article');
                     card.className = 'card mission-card';
+                    card.dataset.missionId = m.id;
 
                     const isReady = m.completed && !m.claimed;
                     const isClaimed = Boolean(m.claimed);
@@ -7659,7 +8169,7 @@
                                 if (!r.success) throw new Error(r.message);
                                 showGameToast('success', 'Misi Karier Selesai!', r.message || 'Hadiah berhasil diklaim');
                                 refreshSnapshot();
-                                openPeriodicMissionsModal('CAREER');
+                                openPeriodicMissionsModal('CAREER', m.id);
                             } catch (err) {
                                 claiming = false;
                                 claimBtn.disabled = false;
@@ -7704,6 +8214,7 @@
                 sorted.forEach(m => {
                     const card = document.createElement('article');
                     card.className = 'card mission-card';
+                    card.dataset.missionId = m.id;
 
                     const isReady = m.completed && !m.claimed;
                     const isClaimed = Boolean(m.claimed);
@@ -7730,7 +8241,7 @@
                                 if (!r.success) throw new Error(r.message);
                                 showGameToast('success', 'Misi Selesai!', r.message || 'Hadiah berhasil diklaim', 'MISSION_CLAIM:' + m.id);
                                 refreshSnapshot();
-                                openPeriodicMissionsModal(activeTab);
+                                openPeriodicMissionsModal(activeTab, m.id);
                             } catch (err) {
                                 claiming = false;
                                 claimBtn.disabled = false;
@@ -7746,11 +8257,17 @@
         } catch (e) {
             flowText(contentBox, 'Gagal memuat misi', e.message);
         }
+        if (claimedMissionId != null) {
+            const claimedCard = contentBox.querySelector(`[data-mission-id="${CSS.escape(String(claimedMissionId))}"]`);
+            playUiAccent(claimedCard);
+        }
     }
 
     function openLeagueAndRivalModal(mode = 'NET_WORTH') {
+        if (deferViewRead(openLeagueAndRivalModal, ...arguments)) return;
         if (!['NET_WORTH', 'WEEKLY_RETURN'].includes(mode)) mode = 'NET_WORTH';
         const panel=showFlow('Liga & rival');
+        playUiEntrance(panel, 160, 0);
         try {
             const rival=bridgeResult('getRivalStatus');
             const card=node('section','card');
@@ -7891,6 +8408,7 @@
     }
 
     function openNpcProfileModal(entry) {
+        if (deferViewRead(openNpcProfileModal, ...arguments)) return;
         let profile = entry;
         if (bridge.getNpcProfile) {
             try {
@@ -7902,6 +8420,7 @@
         }
 
         const panel = showFlow(profile.name || 'Profil Investor');
+        playUiEntrance(panel, 160, 0);
 
         // Kartu Identitas & Avatar Anime (REV-05 / Opsi B)
         const headerCard = node('section', 'card');
@@ -8135,7 +8654,9 @@
     }
 
     function openMarketBossModal() {
+        if (deferViewRead(openMarketBossModal, ...arguments)) return;
         const panel = showFlow('Duel Bos Taipan Pasar');
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Tantangan Bos', 'Kalahkan return 4 Bos Taipan untuk meraih hadiah modal tunai dan gelar prestisius.');
 
         if (!bridge.getMarketBosses) {
@@ -8215,7 +8736,9 @@
     }
 
     function openTaxAuditModal() {
+        if (deferViewRead(openTaxAuditModal, ...arguments)) return;
         const panel = showFlow('Audit Pajak & Kepatuhan Risiko');
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Status Kepatuhan', 'Evaluasi rasio utang & kelayakan diskon pajak dividen.');
 
         if (!bridge.getTaxAuditStatus) {
@@ -8242,9 +8765,14 @@
         }
     }
 
-    function openPortfolioInsuranceModal() {
+    async function openPortfolioInsuranceModal() {
+        if (clockSyncRunning) {
+            try { await clockSyncPromise; }
+            catch (error) { return; }
+        }
         const panel = showFlow('Asuransi Portofolio (Hedging)');
-        flowText(panel, 'Status Proteksi', 'Lindungi portofolio dari anomali crash pasar (klaim otomatis cair jika indeks anjlok > 5%).');
+        playUiEntrance(panel, 160, 0);
+        flowText(panel, 'Status Proteksi', 'Polis melindungi kejadian setelah pembelian. Klaim otomatis cair jika indeks anjlok > 5%.');
 
         if (!bridge.getPortfolioInsuranceStatus) {
             flowText(panel, 'Status', 'Layanan asuransi belum tersedia.');
@@ -8264,12 +8792,38 @@
                     </div>
                     <div class="data-row"><span>ID Polis</span><strong>${pol.policyId}</strong></div>
                     <div class="data-row"><span>Premi Dibayar</span><strong>${pol.premiumPaid}</strong></div>
+                    <div class="data-row"><span>Mulai proteksi</span><strong>${pol.purchasedTimestamp ? new Date(pol.purchasedTimestamp).toLocaleString('id-ID', {timeZone:'Asia/Jakarta'}) + ' WIB' : 'Polis dari simpanan sebelumnya'}</strong></div>
                     <div class="data-row"><span>Sisa Masa Berlaku</span><strong>${pol.remainingSessions} Sesi Bursa</strong></div>
-                    <p class="notice" style="margin-top:10px; font-size:0.8rem;">Polis akan otomatis mencairkan klaim 80% ganti rugi jika terjadi crash pasar > 5%.</p>
+                    <p class="notice" style="margin-top:10px; font-size:0.8rem;">Klaim mengganti 80% kerugian dari kejadian setelah pembelian, satu kali selama polis aktif.</p>
                 `;
+                panel.appendChild(card);
             } else {
+                // Jika ada polis sebelumnya yang sudah diklaim, tampilkan kartu ringkasan klaim (QR22)
+                if (ins.policy && ins.policy.isClaimed) {
+                    const pol = ins.policy;
+                    const histCard = document.createElement('section');
+                    histCard.className = 'card';
+                    histCard.style.cssText = 'border-left: 4px solid var(--teal); margin-bottom: 14px; background: rgba(20, 241, 149, 0.06);';
+                    const claimTimeStr = pol.claimedTimestamp
+                        ? new Date(pol.claimedTimestamp).toLocaleString('id-ID', {timeZone:'Asia/Jakarta'}) + ' WIB'
+                        : 'Sesuai catatan transaksi bursa';
+                    const claimValStr = pol.claimedAmount || 'Tercairkan ke kas pribadi';
+                    histCard.innerHTML = `
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                            <span class="eyebrow" style="color:var(--teal); font-weight:700;">STATUS: POLIS SELESAI DIKLAIM</span>
+                            <span class="badge" style="background:rgba(20, 241, 149, 0.2); color:var(--teal); font-size:0.75rem; font-weight:700;">✓ Klaim Berhasil</span>
+                        </div>
+                        <div class="data-row"><span>ID Polis Terakhir</span><strong>${pol.policyId}</strong></div>
+                        <div class="data-row"><span>Premi Dibayar</span><strong>${pol.premiumPaid}</strong></div>
+                        <div class="data-row"><span>Dana Klaim Dicairkan</span><strong style="color:var(--teal); font-size:1rem;">${claimValStr}</strong></div>
+                        <div class="data-row"><span>Waktu Pencairan</span><strong>${claimTimeStr}</strong></div>
+                        <p style="font-size:0.78rem; color:var(--text-secondary); margin:8px 0 0 0;">Penggantian klaim 80% kerugian crash pasar telah dikreditkan ke saldo kas pribadi Anda.</p>
+                    `;
+                    panel.appendChild(histCard);
+                }
+
                 card.innerHTML = `
-                    <h3 style="font-size:1.05rem; color:#FFF; margin-bottom:8px;">Pengajuan Polis Asuransi Baru</h3>
+                    <h3 style="font-size:1.05rem; color:#FFF; margin-bottom:8px;">${ins.policy && ins.policy.isClaimed ? 'Pengajuan Polis Asuransi Berikutnya' : 'Pengajuan Polis Asuransi Baru'}</h3>
                     <div class="data-row"><span>Cakupan Penggantian</span><strong>80% dari Total Kerugian Crash</strong></div>
                     <div class="data-row"><span>Biaya Premi</span><strong>1.0% dari Nilai Portofolio (Min Rp 500.000)</strong></div>
                     <div class="data-row"><span>Masa Perlindungan</span><strong>5 Sesi Bursa Mendatang</strong></div>
@@ -8282,17 +8836,17 @@
                     try {
                         const res = JSON.parse(bridge.purchasePortfolioInsurance(5));
                         if (res.success) {
-                            alert('Polis asuransi portofolio lindung nilai 80% berhasil dibeli!');
+                            showGameToast('success', 'Asuransi Aktif', 'Polis asuransi portofolio lindung nilai 80% berhasil dibeli.');
                             refreshSnapshot();
                             openPortfolioInsuranceModal();
                         } else {
-                            alert('Gagal membeli polis: ' + res.message);
+                            showGameToast('info', 'Pembelian Gagal', res.message || 'Gagal membeli polis.');
                         }
-                    } catch(err) { alert('Galat pembelian asuransi: ' + err.message); }
+                    } catch(err) { showGameToast('info', 'Galat Asuransi', err.message); }
                 };
                 card.appendChild(buyPolBtn);
+                panel.appendChild(card);
             }
-            panel.appendChild(card);
         } catch(e) {
             flowText(panel, 'Galat', e.message);
         }
@@ -8323,6 +8877,7 @@
     }
 
     function openCustomFundBuilderModal() {
+        if (deferViewRead(openCustomFundBuilderModal, ...arguments)) return;
         const panel = showFlow('Meracik Reksa Dana Kustom');
         flowText(panel, 'Rekayasa Portofolio Mandiri', 'Rancang alokasi aset campuran (Saham, Komoditas, Kripto, Kas) dan terbitkan unit reksa dana untuk menarik dana kelolaan nasabah.');
 
@@ -8464,7 +9019,9 @@
     }
 
     function openTransactionHistoryModal(selectedAccountId = null) {
+        if (deferViewRead(openTransactionHistoryModal, ...arguments)) return;
         const panel = showFlow('Riwayat Transaksi');
+        playUiEntrance(panel, 160, 0);
         const accId = selectedAccountId || (currentAccount ? currentAccount.id : 'ACC-PERSONAL-001');
 
         flowText(panel, 'Catatan Mutasi Akun', 'Catatan transaksi perdagangan saham, dividen, biaya, pendapatan, dan pendanaan akun.');
@@ -8553,85 +9110,202 @@
         }
     }
 
-    function openAvatarPickerModal() {
-        const panel = showFlow('Pilih Avatar Profil');
-        flowText(panel, 'Koleksi Avatar Investor', 'Pilih ikon avatar yang mewakili karakter Anda di bursa saham.');
+    function profileAvatarPath(profile) {
+        const id = /^AVATAR-(00[1-9])$/.exec(profile.equippedAvatar || '');
+        return profile.avatarPath || `img/avatars/avatar_${id ? id[1] : '001'}.webp`;
+    }
 
-        const grid = document.createElement('div');
-        grid.style.cssText = 'display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; margin-top:12px;';
+    function renderHeaderAvatar(profile) {
+        const mark = document.querySelector('#btn-settings .brand-mark');
+        if (!mark) return;
+        let image = mark.querySelector('img');
+        if (!image) {
+            image = node('img'); image.alt = ''; image.hidden = true;
+            image.style.cssText = 'width:100%;height:100%;object-fit:cover;border-radius:inherit;';
+            const fallback = mark.querySelector('svg');
+            image.onload = () => { image.hidden = false; if (fallback) fallback.style.display = 'none'; };
+            image.onerror = () => { image.hidden = true; if (fallback) fallback.style.display = ''; };
+            mark.append(image);
+        }
+        const path = profileAvatarPath(profile);
+        if (image.getAttribute('src') !== path) image.src = path;
+    }
 
-        const avatars = [
-            { id: 'AVATAR-001', name: 'Trader Muda', icon: '🧑‍💼', file: 'img/avatars/avatar_001.webp' },
-            { id: 'AVATAR-002', name: 'Analis Riset', icon: '👩‍💼', file: 'img/avatars/avatar_002.webp' },
-            { id: 'AVATAR-003', name: 'Eksekutif Top', icon: '👨‍💼', file: 'img/avatars/avatar_003.webp' },
-            { id: 'AVATAR-004', name: 'Taipan Saham', icon: '👑', file: 'img/avatars/avatar_004.webp' },
-            { id: 'AVATAR-005', name: 'Algo Trader', icon: '⚡', file: 'img/avatars/avatar_005.webp' },
-            { id: 'AVATAR-006', name: 'Manajer Dana', icon: '💼', file: 'img/avatars/avatar_006.webp' },
-            { id: 'AVATAR-007', name: 'Konglomerat', icon: '🏛️', file: 'img/avatars/avatar_007.webp' },
-            { id: 'AVATAR-008', name: 'Sultan Emas', icon: '💎', file: 'img/avatars/avatar_008.webp' },
-            { id: 'AVATAR-009', name: 'Banker Senior', icon: '🏦', file: 'img/avatars/avatar_009.webp' }
-        ];
+    function openAvatarPickerModal(activeTab = 'avatar', changedAvatarId = null) {
+        if (deferViewRead(openAvatarPickerModal, ...arguments)) return;
+        const panel = showFlow('Kustomisasi Avatar & Bingkai');
+        flowText(panel, 'Koleksi Kosmetik Profil', 'Pilih ikon avatar dan bingkai ornamen untuk memperindah profil trader Anda.');
 
-        let curEquipped = 'AVATAR-001';
-        try {
-            if (bridge.getPlayerProfile) {
-                const prof = JSON.parse(bridge.getPlayerProfile());
-                if (prof.equippedAvatar) curEquipped = prof.equippedAvatar;
-                else if (prof.avatarId) curEquipped = 'AVATAR-' + String(prof.avatarId).padStart(3, '0');
-            }
-        } catch(e) {}
+        const navWrap = document.createElement('div');
+        navWrap.style.cssText = 'display:flex; gap:8px; margin-bottom:12px;';
+        const tabAvatarBtn = node('button', `subtab-pill ${activeTab === 'avatar' ? 'active' : ''}`, '🧑‍💼 Avatar Profil');
+        tabAvatarBtn.type = 'button';
+        const tabFrameBtn = node('button', `subtab-pill ${activeTab === 'frame' ? 'active' : ''}`, '🖼️ Bingkai Ornamen');
+        tabFrameBtn.type = 'button';
+        navWrap.append(tabAvatarBtn, tabFrameBtn);
+        panel.append(navWrap);
 
-        avatars.forEach(av => {
-            const card = document.createElement('div');
-            const isCur = av.id === curEquipped;
-            card.style.cssText = `background:var(--surface-raised); border:2px solid ${isCur ? 'var(--gold)' : 'var(--border)'}; border-radius:12px; padding:10px 4px; text-align:center; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:6px; transition:all 0.15s ease;`;
+        const content = document.createElement('div');
+        panel.append(content);
 
-            const img = document.createElement('img');
-            img.src = av.file;
-            img.style.cssText = 'width:56px; height:56px; border-radius:50%; object-fit:cover; border:2px solid var(--border);';
-            img.onerror = () => {
-                img.style.display = 'none';
-                fallbackIcon.style.display = 'grid';
-            };
+        tabAvatarBtn.onclick = () => openAvatarPickerModal('avatar');
+        tabFrameBtn.onclick = () => openAvatarPickerModal('frame');
 
-            const fallbackIcon = document.createElement('div');
-            fallbackIcon.style.cssText = 'width:56px; height:56px; border-radius:50%; background:rgba(227,189,127,0.15); display:none; place-items:center; font-size:1.6rem; border:2px solid var(--border);';
-            fallbackIcon.textContent = av.icon;
+        if (activeTab === 'avatar') {
+            const grid = document.createElement('div');
+            grid.style.cssText = 'display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; margin-top:6px;';
 
-            const name = document.createElement('strong');
-            name.style.cssText = 'font-size:0.74rem; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%;';
-            name.textContent = av.name;
+            const avatars = [
+                { id: 'AVATAR-001', name: 'Trader Muda', icon: '🧑‍💼', file: 'img/avatars/avatar_001.webp' },
+                { id: 'AVATAR-002', name: 'Analis Riset', icon: '👩‍💼', file: 'img/avatars/avatar_002.webp' },
+                { id: 'AVATAR-003', name: 'Eksekutif Top', icon: '👨‍💼', file: 'img/avatars/avatar_003.webp' },
+                { id: 'AVATAR-004', name: 'Taipan Saham', icon: '👑', file: 'img/avatars/avatar_004.webp' },
+                { id: 'AVATAR-005', name: 'Algo Trader', icon: '⚡', file: 'img/avatars/avatar_005.webp' },
+                { id: 'AVATAR-006', name: 'Manajer Dana', icon: '💼', file: 'img/avatars/avatar_006.webp' },
+                { id: 'AVATAR-007', name: 'Konglomerat', icon: '🏛️', file: 'img/avatars/avatar_007.webp' },
+                { id: 'AVATAR-008', name: 'Sultan Emas', icon: '💎', file: 'img/avatars/avatar_008.webp' },
+                { id: 'AVATAR-009', name: 'Banker Senior', icon: '🏦', file: 'img/avatars/avatar_009.webp' }
+            ];
 
-            const badge = document.createElement('span');
-            badge.className = 'm-tag ' + (isCur ? 'pos' : 'neutral');
-            badge.style.fontSize = '0.62rem';
-            badge.textContent = isCur ? '✓ Terpasang' : 'Pilih';
-
-            card.append(img, fallbackIcon, name, badge);
-
-            card.onclick = () => {
-                try {
-                    if (bridge.equipCosmetic) {
-                        bridge.equipCosmetic('AVATAR', av.id);
-                    }
-                    curEquipped = av.id;
-                    showGameToast('success', 'Avatar Terpasang!', `Ikon profil ${av.name} berhasil digunakan.`);
-                    refreshSnapshot();
-                    openAvatarPickerModal();
-                } catch(e) {
-                    showGameToast('info', 'Gagal Memasang Avatar', e.message);
+            let curEquipped = 'AVATAR-001';
+            try {
+                if (bridge.getPlayerProfile) {
+                    const prof = JSON.parse(bridge.getPlayerProfile());
+                    if (prof.equippedAvatar) curEquipped = prof.equippedAvatar;
+                    else if (prof.avatarId) curEquipped = 'AVATAR-' + String(prof.avatarId).padStart(3, '0');
                 }
-            };
+            } catch(e) {}
 
-            grid.appendChild(card);
-        });
+            avatars.forEach(av => {
+                const isCur = av.id === curEquipped;
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.className = 'card avatar-select-btn';
+                card.dataset.avatarId = av.id;
+                card.setAttribute('aria-label', `Pasang avatar ${av.name}${isCur ? ' (Sudah Terpasang)' : ''}`);
+                card.setAttribute('aria-pressed', String(isCur));
+                card.style.cssText = `background:var(--surface-raised); border:2px solid ${isCur ? 'var(--gold)' : 'var(--border)'}; border-radius:12px; padding:10px 4px; text-align:center; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:6px; transition:all 0.15s ease; width:100%; box-sizing:border-box; color:inherit; font:inherit;`;
 
-        panel.appendChild(grid);
+                const img = document.createElement('img');
+                img.src = av.file;
+                img.style.cssText = 'width:56px; height:56px; border-radius:50%; object-fit:cover; border:2px solid var(--border);';
+                img.onerror = () => {
+                    img.style.display = 'none';
+                    fallbackIcon.style.display = 'grid';
+                };
+
+                const fallbackIcon = document.createElement('div');
+                fallbackIcon.style.cssText = 'width:56px; height:56px; border-radius:50%; background:rgba(227,189,127,0.15); display:none; place-items:center; font-size:1.6rem; border:2px solid var(--border);';
+                fallbackIcon.textContent = av.icon;
+
+                const name = document.createElement('strong');
+                name.style.cssText = 'font-size:0.74rem; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; width:100%;';
+                name.textContent = av.name;
+
+                const badge = document.createElement('span');
+                badge.className = 'm-tag ' + (isCur ? 'pos' : 'neutral');
+                badge.style.fontSize = '0.62rem';
+                badge.textContent = isCur ? '✓ Terpasang' : 'Pasang';
+
+                card.append(img, fallbackIcon, name, badge);
+
+                card.onclick = async () => {
+                    card.disabled = true;
+                    try {
+                        if (clockSyncRunning) await clockSyncPromise;
+                        if (!card.isConnected) return;
+                        const equipped = bridgeResult('equipCosmetic', 'AVATAR', av.id);
+                        renderHeaderAvatar(equipped);
+                        curEquipped = av.id;
+                        showGameToast('success', 'Avatar Terpasang!', `Ikon profil ${av.name} berhasil digunakan.`);
+                        refreshSnapshot();
+                        openAvatarPickerModal('avatar', av.id);
+                    } catch(e) {
+                        showGameToast('info', 'Gagal Memasang Avatar', e.message);
+                    } finally { card.disabled = false; }
+                };
+
+                grid.appendChild(card);
+            });
+            content.appendChild(grid);
+            if (changedAvatarId === curEquipped) {
+                const activeAvatar = grid.querySelector(`[data-avatar-id="${CSS.escape(changedAvatarId)}"]`);
+                activeAvatar?.focus({ preventScroll: true });
+                playUiAccent(activeAvatar);
+            }
+        } else {
+            const grid = document.createElement('div');
+            grid.style.cssText = 'display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; margin-top:6px;';
+
+            const frames = [
+                { id: 'FRAME-001', name: 'Baja Klasik', icon: '🛡️', rarity: 'Umum' },
+                { id: 'FRAME-002', name: 'Perunggu Juara', icon: '🥉', rarity: 'Tidak Umum' },
+                { id: 'FRAME-003', name: 'Emas Taipan', icon: '🥇', rarity: 'Langka' },
+                { id: 'FRAME-004', name: 'Naga Kaisar', icon: '🐉', rarity: 'Legendaris' }
+            ];
+
+            let curFrame = 'FRAME-001';
+            try {
+                if (bridge.getPlayerProfile) {
+                    const prof = JSON.parse(bridge.getPlayerProfile());
+                    if (prof.equippedFrame) curFrame = prof.equippedFrame;
+                }
+            } catch(e) {}
+
+            frames.forEach(fr => {
+                const isCur = fr.id === curFrame;
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.className = 'card avatar-select-btn';
+                card.setAttribute('aria-label', `Pasang bingkai ${fr.name}${isCur ? ' (Sudah Terpasang)' : ''}`);
+                card.setAttribute('aria-pressed', String(isCur));
+                card.style.cssText = `background:var(--surface-raised); border:2px solid ${isCur ? 'var(--gold)' : 'var(--border)'}; border-radius:12px; padding:12px 8px; text-align:center; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:6px; transition:all 0.15s ease; width:100%; box-sizing:border-box; color:inherit; font:inherit;`;
+
+                const iconDiv = document.createElement('div');
+                iconDiv.style.cssText = 'font-size:2rem; margin-bottom:2px;';
+                iconDiv.textContent = fr.icon;
+
+                const name = document.createElement('strong');
+                name.style.cssText = 'font-size:0.82rem; color:var(--text);';
+                name.textContent = fr.name;
+
+                const sub = document.createElement('small');
+                sub.style.cssText = 'font-size:0.7rem; color:var(--text-secondary);';
+                sub.textContent = fr.rarity;
+
+                const badge = document.createElement('span');
+                badge.className = 'm-tag ' + (isCur ? 'pos' : 'neutral');
+                badge.style.fontSize = '0.62rem';
+                badge.textContent = isCur ? '✓ Terpasang' : 'Pasang';
+
+                card.append(iconDiv, name, sub, badge);
+
+                card.onclick = async () => {
+                    card.disabled = true;
+                    try {
+                        if (clockSyncRunning) await clockSyncPromise;
+                        if (!card.isConnected) return;
+                        bridgeResult('equipCosmetic', 'FRAME', fr.id);
+                        curFrame = fr.id;
+                        showGameToast('success', 'Bingkai Terpasang!', `Bingkai ${fr.name} berhasil digunakan.`);
+                        refreshSnapshot();
+                        openAvatarPickerModal('frame');
+                    } catch(e) {
+                        showGameToast('info', 'Gagal Memasang Bingkai', e.message);
+                    } finally { card.disabled = false; }
+                };
+
+                grid.appendChild(card);
+            });
+            content.appendChild(grid);
+        }
     }
 
     function openPlayerProfileModal(activeSubtab = 'KINERJA') {
+        if (deferViewRead(openPlayerProfileModal, activeSubtab)) return;
         if (!['KINERJA', 'KEUANGAN', 'PENCAPAIAN', 'PENGATURAN'].includes(activeSubtab)) activeSubtab = 'KINERJA';
         const panel = showFlow('Profil Saya');
+        playUiEntrance(panel, 180, 0);
         flowText(panel, 'Identitas & Rekam Jejak', 'Statistik lengkap performa, portofolio finansial, dan pencapaian karier Anda.');
 
         if (!bridge.getPlayerProfile) {
@@ -8641,6 +9315,7 @@
 
         try {
             const p = JSON.parse(bridge.getPlayerProfile());
+            renderHeaderAvatar(p);
             const fin = p.financialSummary || {};
 
             // Header Ringkasan Singkat di Atas
@@ -8649,26 +9324,27 @@
             headerHero.style.cssText = 'background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:12px;';
 
             const avRow = document.createElement('div');
-            avRow.style.cssText = 'display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;';
+            avRow.style.cssText = 'display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;';
             const leftCol = document.createElement('div');
-            leftCol.style.cssText = 'display:flex; align-items:center; gap:12px;';
+            leftCol.style.cssText = 'display:flex; align-items:center; gap:12px; min-width:0; flex:1 1 auto;';
             const avImg = document.createElement('img');
-            avImg.src = p.avatarPath || 'img/avatars/avatar_001.webp';
+            avImg.src = profileAvatarPath(p);
             avImg.onerror = () => { avImg.src = 'img/avatars/avatar_001.webp'; };
-            avImg.style.cssText = 'width:54px; height:54px; border-radius:50%; object-fit:cover; border:2px solid var(--gold); background:var(--surface-raised);';
+            avImg.style.cssText = 'width:54px; height:54px; border-radius:50%; object-fit:cover; border:2px solid var(--gold); background:var(--surface-raised); flex-shrink:0;';
             const textCol = document.createElement('div');
+            textCol.style.cssText = 'min-width:0; flex:1;';
             const nameEl = document.createElement('strong');
-            nameEl.style.cssText = 'font-size:1.05rem; color:var(--text-primary); display:block;';
+            nameEl.style.cssText = 'font-size:1.05rem; color:var(--text-primary); display:block; overflow-wrap:break-word; word-break:normal;';
             nameEl.textContent = p.playerName || 'Trader Nusantara';
             const roleEl = document.createElement('small');
-            roleEl.style.color = 'var(--text-secondary)';
+            roleEl.style.cssText = 'color:var(--text-secondary); display:block; overflow-wrap:break-word;';
             roleEl.textContent = `${p.careerRank || 'Novice Trader'} · Level ${p.currentLevel || 1}`;
             textCol.append(nameEl, roleEl);
             leftCol.append(avImg, textCol);
             avRow.append(leftCol);
             const avBtn = node('button', 'btn-secondary', '🎨 Ganti Avatar');
             avBtn.type = 'button';
-            avBtn.style.cssText = 'padding:6px 12px; font-size:0.75rem; font-weight:700; border-radius:8px;';
+            avBtn.style.cssText = 'padding:6px 12px; font-size:0.75rem; font-weight:700; border-radius:8px; flex-shrink:0;';
             avBtn.onclick = () => openAvatarPickerModal();
             avRow.append(avBtn);
 
@@ -8793,6 +9469,7 @@
                 powerSaveCheck.onchange = () => {
                     const next = powerSaveCheck.checked;
                     document.documentElement.classList.toggle('power-save', next);
+                    if (next) stopUiMotion();
                     try { localStorage.setItem('game_power_save', next ? 'true' : 'false'); } catch(e) {}
                 };
                 powerSaveLabel.append(powerSaveCheck, node('span', '', 'Mode hemat daya / kinerja cepat'));
@@ -8855,7 +9532,7 @@
                         showGameToast(result.success ? 'success' : 'warning', result.success ? 'Checkpoint Dimuat' : 'Gagal Memuat', result.message || 'Hasil dari domain.');
                     } catch (error) { showGameToast('warning', 'Load Gagal', error.message); }
                 });
-                flowButton(saveCard, 'Panduan tutorial interaktif', openTutorialModal);
+                flowButton(saveCard, 'Panduan Bermain & Bantuan', openTutorialModal);
                 flowButton(saveCard, 'Menu awal & mulai baru', openEntryPicker);
                 contentBox.append(saveCard);
             }
@@ -8866,6 +9543,7 @@
     }
 
     function openInvestorArchetypeModal() {
+        if (deferViewRead(openInvestorArchetypeModal, ...arguments)) return;
         const panel = showFlow('Tipe & Gaya Trading');
         if (!bridge.getInvestorArchetype) {
             flowText(panel, 'Status', 'Layanan analisis gaya trading belum tersedia.');
@@ -8879,11 +9557,11 @@
             const hero = node('section', 'card');
             hero.style.cssText = 'background:linear-gradient(135deg, rgba(153,69,255,0.15) 0%, rgba(21,31,58,0.85) 100%); border:1px solid rgba(153,69,255,0.4); border-radius:12px; padding:16px; margin-bottom:14px;';
             hero.innerHTML = `
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                    <span class="eyebrow" style="color:#C4A1FF; font-weight:700;">TIPE TRADING ANDA</span>
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+                    <span class="eyebrow" style="color:#C4A1FF; font-weight:700; white-space:nowrap;">TIPE TRADING ANDA</span>
                     <span class="m-tag pos">${a.confidence || 'Dianalisis'}</span>
                 </div>
-                <h2 style="font-size:1.35rem; color:#FFF; font-weight:700; margin:2px 0 6px;">${a.label || 'Sedang Terbentuk'}</h2>
+                <h2 style="font-size:1.35rem; color:#FFF; font-weight:700; margin:2px 0 6px; overflow-wrap:break-word; word-break:normal;">${a.label || 'Sedang Terbentuk'}</h2>
                 <p style="font-size:0.78rem; color:var(--text-secondary); line-height:1.45; margin-bottom:10px;">
                     ${a.description || 'Gaya investasi dianalisis cerdas dari riwayat transaksi pasar riil Anda.'}
                 </p>
@@ -8932,6 +9610,7 @@
     }
 
     function openCollectionsGalleryModal(initialCategory = 'ALL', initialOwnership = 'ALL') {
+        if (deferViewRead(openCollectionsGalleryModal, ...arguments)) return;
         collectionFilterCategory = (typeof initialCategory === 'string') ? initialCategory : 'ALL';
         collectionFilterOwnership = (typeof initialOwnership === 'string') ? initialOwnership : 'ALL';
         const panel = showFlow('Galeri Koleksi Mewah');
@@ -8942,6 +9621,7 @@
     }
 
     function openCollectionItemDetailModal(item) {
+        if (deferViewRead(openCollectionItemDetailModal, ...arguments)) return;
         checkAndRecoverPendingCollectionIntent(item);
         const panel = showFlow('Detail Koleksi: ' + item.name);
         panel.setAttribute('data-collection-detail-id', item.id);
@@ -9066,6 +9746,7 @@
                         refreshSnapshot();
                         closeFlow();
                         loadFirmaView('koleksi');
+                        if (currentTab === 'firma') playUiAccent(views.firma.querySelector(`[data-collection-id="${CSS.escape(String(item.id))}"]`));
                     } catch(err) {
                         showGameToast('info', 'Pembelian Gagal', err.message);
                     }
@@ -9157,7 +9838,9 @@
     }
 
     function openRiskModal() {
+        if (deferViewRead(openRiskModal, ...arguments)) return;
         const panel = showFlow('Fasilitas margin & risiko');
+        playUiEntrance(panel, 180, 0);
         const executeRisk = (method, request, section, status) => {
             const controls = [...section.querySelectorAll('button')].map(button => [button, button.disabled]);
             controls.forEach(([button]) => button.disabled = true);
@@ -9297,7 +9980,7 @@
         if (!currentAccount || !bridge.previewFx || !bridge.confirmFx) {
             flowText(panel, 'FX belum tersedia', 'Bridge preview/konfirmasi domain belum tersedia.'); return;
         }
-        flowText(panel, 'Akun', `${currentAccount.name} (${currentAccount.id})`);
+        flowText(panel, 'Akun', currentAccount.name || 'Akun Pribadi');
         flowText(panel, 'Aturan simulasi', 'Penukaran memakai kurs dan biaya simulasi. Periksa jumlah bersih pada langkah berikutnya.');
         const fromLabel = document.createElement('label'); fromLabel.htmlFor = 'fx-from'; fromLabel.textContent = 'Mata uang asal';
         const from = document.createElement('select'); from.id = 'fx-from'; from.className = 'input-field';
@@ -9308,7 +9991,8 @@
         amount.value = draft ? draft.amount : '';
         const error = document.createElement('p'); error.setAttribute('role', 'alert'); error.tabIndex = -1;
         panel.append(fromLabel, from, amountLabel, amount, error);
-        flowButton(panel, 'Tinjau konversi', () => {
+        flowButton(panel, 'Tinjau konversi', function reviewFx() {
+            if (deferViewRead(reviewFx)) return;
             if (!Number.isFinite(Number(amount.value)) || Number(amount.value) <= 0) { error.textContent = 'Isi jumlah positif dalam mata uang asal.'; error.focus(); return; }
             const request = {accountId:currentAccount.id, from:from.value, to:from.value === 'IDR' ? 'USD' : 'IDR', amount:amount.value, requestId:generateSafeId('FX-UI')};
             try {
@@ -9320,6 +10004,7 @@
     }
     function showFxReview(preview, request) {
         const panel = showFlow('Tinjau konversi FX', true);
+        playUiEntrance(panel);
         flowText(panel, 'Akun', preview.accountName);
         flowText(panel, 'Konversi uang game', `${preview.amount} ${preview.from} → ${preview.to}`);
         flowText(panel, 'Bid / ask (IDR per USD)', `${preview.bid} / ${preview.ask}`);
@@ -9331,23 +10016,45 @@
         flowText(panel, 'Quote / berlaku hingga', `${preview.quoteId} / ${new Date(preview.expiresAt).toLocaleString('id-ID')}`);
         flowText(panel, 'Batas', 'Perubahan kurs atau kedaluwarsa ditolak domain. Review tidak mengubah saldo.');
         flowButton(panel, 'Ubah / perbarui estimasi', () => openFxForm(request));
-        flowButton(panel, 'Konfirmasi konversi', event => {
-            event.currentTarget.disabled = true;
+        flowButton(panel, 'Konfirmasi konversi', async event => {
+            const button = event.currentTarget;
+            button.disabled = true;
             request.quoteId = preview.quoteId;
             try {
+                if (clockSyncRunning) await clockSyncPromise;
                 const result = JSON.parse(bridge.confirmFx(JSON.stringify(request)));
-                const receipt = showFlow('Hasil konversi FX', true);
-                flowText(receipt, 'Status', result.success ? result.status : 'DITOLAK');
-                flowText(receipt, 'Akun', result.accountId || request.accountId);
-                flowText(receipt, 'ID permintaan', request.requestId);
-                flowText(receipt, 'Pesan', result.message);
-                if (result.success) {
-                    flowText(receipt, 'Debit / kredit bersih', `${result.amount} / ${result.net}`);
-                    flowText(receipt, 'Kurs aktual / quote', `${result.effectiveRate} / ${result.quoteId}`);
-                    flowText(receipt, 'Biaya aktual', result.fee);
-                } else flowButton(receipt, 'Kembali ke draft FX', () => openFxForm(request));
+                const receipt = showFlow('Hasil Konversi FX', true);
+                const isSuccess = Boolean(result.success);
+                const statusHuman = isSuccess ? (result.status === 'SETTLED' ? '✓ Selesai' : result.status) : 'Ditolak';
+                const accountHuman = currentAccount?.name || preview.accountName || 'Akun Pribadi';
+
+                const statusRow = flowText(receipt, 'Status', statusHuman);
+                if (isSuccess && result.status === 'SETTLED') playUiAccent(statusRow);
+                flowText(receipt, 'Akun', accountHuman);
+                flowText(receipt, 'Pesan', result.message || (isSuccess ? 'Konversi valuta berhasil diproses.' : 'Konversi gagal.'));
+
+                if (isSuccess) {
+                    flowText(receipt, 'Konversi Bersih', `${result.amount} ${request.from} → ${result.net} ${request.to}`);
+                    flowText(receipt, 'Kurs Efektif', `${result.effectiveRate} IDR / USD`);
+                    flowText(receipt, 'Biaya Transaksi', result.fee || 'Rp 0');
+
+                    const techDetails = document.createElement('details');
+                    techDetails.className = 'card';
+                    techDetails.style.marginTop = '10px';
+                    techDetails.innerHTML = `
+                        <summary style="font-size:0.8rem; font-weight:700; cursor:pointer; color:var(--text-secondary);">Rincian Bukti & Keterlacakan Transaksi</summary>
+                        <div class="data-row" style="margin-top:6px;"><span>ID Permintaan</span><strong style="font-size:0.75rem; word-break:break-all;">${request.requestId}</strong></div>
+                        <div class="data-row"><span>ID Kuotasi</span><strong style="font-size:0.75rem;">${result.quoteId || preview.quoteId}</strong></div>
+                        <div class="data-row"><span>Akun ID</span><strong>${result.accountId || request.accountId}</strong></div>
+                    `;
+                    receipt.appendChild(techDetails);
+                } else {
+                    flowButton(receipt, 'Kembali ke Draft FX', () => openFxForm(request));
+                }
                 refreshSnapshot();
             } catch (failure) {
+                button.disabled = false;
+                console.error('FX Confirm error:', failure);
                 flowText(panel, 'Status belum terkonfirmasi', `Jangan membuat permintaan baru. Pertahankan ID ${request.requestId}; pemulihan status FX masih dalam remediasi.`);
             }
         });
@@ -9356,21 +10063,81 @@
     // 5. Order Ticket Modal Handling
     const orderModal = document.getElementById('order-modal');
     const btnCloseModal = document.getElementById('btn-close-modal');
-    const orderForm = document.getElementById('order-form');
     const inputOrderQty = document.getElementById('order-qty');
     const inputOrderLimit = document.getElementById('order-limit-price');
     const estTotalDisplay = document.getElementById('order-est-total');
+
+    const orderTypesDialog = document.getElementById('order-types-dialog');
+    document.getElementById('btn-order-types').onclick = () => orderTypesDialog.showModal();
+    document.getElementById('btn-close-order-types').onclick = () => orderTypesDialog.close();
+    orderTypesDialog.addEventListener('close', () => document.getElementById('btn-order-types').focus());
+    for (const [id, delta] of [['order-lot-minus', -1], ['order-lot-plus', 1]]) {
+        document.getElementById(id).onclick = () => {
+            inputOrderQty.value = Math.max(1, Number(inputOrderQty.value) + delta);
+            updateOrderEstimate();
+        };
+    }
+    for (const [id, delta] of [['order-price-minus', -1], ['order-price-plus', 1]]) {
+        document.getElementById(id).onclick = async () => {
+            const instrument = selectedInstrument;
+            const ticketVersion = orderTicketVersion;
+            const startingPrice = inputOrderLimit.value;
+            const type = selectedOrderType();
+            try {
+                if (clockSyncRunning) await clockSyncPromise;
+                if (!instrument || ticketVersion !== orderTicketVersion || clockSyncBlocked
+                        || startingPrice !== inputOrderLimit.value || type !== selectedOrderType()) return;
+                const result = bridgeResult('getAdjacentOrderPrice', instrument.id,
+                    startingPrice || instrument.currentPriceRaw, delta);
+                inputOrderLimit.value = result.price; updateOrderEstimate();
+            } catch (error) { document.getElementById('order-error').textContent = error.message; }
+        };
+    }
+    function renderOrderTicketMarket() {
+        if (!selectedInstrument) return;
+        const stock = selectedInstrument, values = marketStatsValues(stock);
+        const section = document.getElementById('order-market-context');
+        section.replaceChildren();
+        const stats = node('div', 'order-market-stats');
+        for (const [label, field] of [['Open','openPriceRaw'],['Prev','previousCloseRaw'],['High','highPriceRaw'],['Low','lowPriceRaw'],['Volume','volumeLots'],['Nilai','dayValueRaw']]) {
+            const row = node('div'); row.append(node('span','',label),node('strong','',values[field])); stats.append(row);
+        }
+        section.append(stats);
+        try {
+            const book = bridgeResult('getOrderBook', stock.id);
+            const table = node('table', 'order-ticket-book'); table.append(node('caption', '', 'Ketuk harga bid/ask untuk mengisi harga limit'));
+            const head = node('tr'); ['Lot','Bid','Ask','Lot'].forEach(text => head.append(node('th','',text))); table.append(head);
+            const levels = Math.max(book.bids?.length || 0, book.asks?.length || 0);
+            for (let i=0; i<Math.min(5,levels); i++) {
+                const row = node('tr'), bid = book.bids[i], ask = book.asks[i];
+                row.append(node('td','',bid ? (bid.quantity / stock.lotSize).toLocaleString('id-ID') : '—'));
+                for (const [level, side] of [[bid,'bid'],[ask,'ask']]) {
+                    const cell = node('td',side === 'bid' ? 'positive' : 'negative');
+                    if (level) { const button = node('button','',Number(level.price).toLocaleString('id-ID',{maximumFractionDigits:4})); button.onclick = () => { document.querySelector('input[name="order-type"][value="LIMIT"]').checked=true; inputOrderLimit.value=level.price; updateOrderEstimate(); }; cell.append(button); }
+                    else cell.textContent='—'; row.append(cell);
+                }
+                row.append(node('td','',ask ? (ask.quantity / stock.lotSize).toLocaleString('id-ID') : '—')); table.append(row);
+            }
+            section.append(table);
+        } catch (error) { section.append(node('p','',error.message)); }
+    }
 
     function selectedOrderType() {
         return document.querySelector('input[name="order-type"]:checked')?.value || 'LIMIT';
     }
 
     let ticketOpener = null;
-    function openOrderTicket(stock, preselectedSide, limitPrice) {
+    let orderTicketVersion = 0;
+    async function openOrderTicket(stock, preselectedSide, limitPrice) {
+        if (clockSyncRunning) {
+            try { await clockSyncPromise; }
+            catch (error) { showGameToast('error', 'Gagal Menyiapkan Order', error.message); return; }
+        }
         leverageSelect.value = '1';
+        orderTicketVersion++;
         ticketOpener = document.activeElement;
         selectedInstrument = stock;
-        document.getElementById('order-unit-label').textContent = `Jumlah unit (1 unit = ${stock.lotSize} saham)`;
+        document.getElementById('order-unit-label').textContent = `${stock.lotSize > 1 ? "Lot" : "Unit"} (1 = ${stock.lotSize} saham)`;
         document.getElementById('order-price-label').textContent = `Harga limit (${stock.currency})`;
         inputOrderLimit.step = 'any';
         document.getElementById('modal-stock-ticker').textContent = stock.ticker + ' (' + stock.exchange + ')';
@@ -9378,6 +10145,9 @@
         if (limitPrice != null) document.querySelector('input[name="order-type"][value="LIMIT"]').checked = true;
         inputOrderLimit.value = limitPrice ?? parseCleanPrice(stock.currentPriceRaw || stock.currentPrice);
         inputOrderQty.value = 1;
+        document.getElementById('order-percent').value = 0;
+        document.getElementById('order-percent-label').value = '0%';
+        document.getElementById('order-stock-name').textContent = stock.name || '';
         orderModal.inert = false;
         orderModal.classList.add('active');
         document.querySelectorAll('body > :not(#order-modal):not(script):not(#toast-container)').forEach(node => node.inert = true);
@@ -9416,11 +10186,18 @@
             button.style.color = '';
         });
         document.getElementById('order-error').textContent = '';
+        const details = document.getElementById('order-ticket-details');
+        details.open = preselectedSide !== 'SELL';
         updateOrderEstimate();
+        if (details.open) renderOrderTicketMarket();
         btnCloseModal.focus();
+        playUiEntrance(orderModal.querySelector('.order-ticket'), 180);
     }
 
     function closeOrderTicket() {
+        orderTicketVersion++;
+        stopUiMotion();
+        orderTypesDialog.close();
         orderModal.classList.remove('active');
         document.querySelectorAll('body > :not(#order-modal):not(script)').forEach(node => {
             node.inert = Boolean(flowPanel) && !node.matches('.flow-page, #toast-container') && (flowPanel.closest('.flow-page').classList.contains('isolated') || !node.matches('.bottom-nav'));
@@ -9431,6 +10208,7 @@
 
     document.addEventListener('keydown', event => {
         if (!orderModal.classList.contains('active')) return;
+        if (orderTypesDialog.open) { if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); orderTypesDialog.close(); } return; }
         if (event.key === 'Escape') {
             event.preventDefault();
             event.stopImmediatePropagation();
@@ -9447,6 +10225,9 @@
     });
     let lastBackPressTime = 0;
     window.closeActiveLayer = () => {
+        const notificationDialog = document.querySelector('.notification-permission-dialog[open]');
+        if (notificationDialog) { notificationDialog.close(); return true; }
+        if (orderTypesDialog.open) { orderTypesDialog.close(); return true; }
         if (orderModal && orderModal.classList.contains('active')) { closeOrderTicket(); return true; }
         if (flowPanel || document.querySelector('.flow-page')) { return closeFlow(); }
         if (currentTab !== 'beranda') {
@@ -9467,36 +10248,30 @@
 
     const leverageSelect = node('select', 'input-field');
     const leverageLabel = node('label', '', 'Pendanaan');
+    leverageLabel.className = 'order-field-row';
     leverageLabel.append(leverageSelect);
     estTotalDisplay.before(leverageLabel);
     leverageSelect.addEventListener('change', updateOrderEstimate);
 
+    let orderEstimateWaiting = false;
+    document.getElementById('order-ticket-details').addEventListener('toggle', event => {
+        if (event.currentTarget.open && orderModal.classList.contains('active')) renderOrderTicketMarket();
+    });
     function updateOrderEstimate() {
         if (!selectedInstrument) {
             estTotalDisplay.textContent = 'Biaya dan perkiraan kas akan ditampilkan sebelum order dikirim.';
             return;
         }
-        const availEl = document.getElementById('order-cash-avail');
-        const reservedEl = document.getElementById('order-cash-reserved');
-        if (currentAccount && selectedInstrument) {
-            const cur = selectedInstrument.currency || 'IDR';
-            let cashObj = null;
-            if (currentAccount.id === latestSnapshot?.personalAccount?.id) {
-                cashObj = latestSnapshot?.personalAccount?.cash ? latestSnapshot.personalAccount.cash[cur] : null;
-            } else {
-                try {
-                    const portRes = bridgeResult('getPortfolio', currentAccount.id);
-                    if (portRes && portRes.cash) cashObj = portRes.cash[cur];
-                } catch(e) {}
-            }
-            if (availEl && cashObj) availEl.textContent = cashObj.available || '-';
-            if (reservedEl && cashObj) reservedEl.textContent = cashObj.reserved || '-';
-        }
         const type = selectedOrderType();
+        document.getElementById('btn-order-types').textContent = ({LIMIT:'Limit',MARKET:'Market',STOP_LOSS:'Batas rugi',TAKE_PROFIT:'Target untung'}[type] || type) + ' ▾';
+        document.getElementById('order-price-row').hidden = type === 'MARKET';
+        document.getElementById('order-expiry-label').textContent = type === 'MARKET' ? 'Langsung' : 'Sampai dibatalkan';
         inputOrderLimit.disabled = type === 'MARKET';
         inputOrderLimit.hidden = type === 'MARKET';
         document.getElementById('order-price-label').hidden = type === 'MARKET';
         const side = document.querySelector('.side-btn.active')?.dataset.side;
+        document.getElementById('order-ticket-title').textContent = side === 'SELL' ? 'Jual saham' : 'Beli saham';
+        orderModal.classList.toggle('is-sell', side === 'SELL');
         const maxLeverage = side === 'BUY' && type === 'MARKET' && currentAccount?.id === latestSnapshot?.personalAccount?.id
             ? Math.min(3, Number(selectedInstrument.maxLeverage) || 1) : 1;
         if (leverageSelect.dataset.limit !== String(maxLeverage)) {
@@ -9509,12 +10284,50 @@
             }
         }
         leverageLabel.hidden = maxLeverage < 2;
-        document.getElementById('order-price-label').textContent =
-            `${type === 'STOP_LOSS' || type === 'TAKE_PROFIT' ? 'Harga Pemicu' : 'Harga Limit'} (${selectedInstrument.currency})`;
+        const sellTypes = {
+            LIMIT: ['Harga minimum', 'Jual di harga ini atau lebih tinggi.'],
+            MARKET: ['', 'Terisi penuh di harga yang tersedia atau batal.'],
+            STOP_LOSS: ['Pemicu batas rugi', 'Order aktif saat harga turun ke pemicu atau lebih rendah.'],
+            TAKE_PROFIT: ['Pemicu target untung', 'Order aktif saat harga naik ke pemicu atau lebih tinggi.']
+        };
+        const modeHint = document.getElementById('order-mode-hint');
+        modeHint.hidden = side !== 'SELL';
+        modeHint.textContent = sellTypes[type]?.[1] || '';
+        const priceLabel = side === 'SELL' ? sellTypes[type]?.[0]
+            : type === 'STOP_LOSS' || type === 'TAKE_PROFIT' ? 'Harga Pemicu' : 'Harga Limit';
+        document.getElementById('order-price-label').textContent = `${priceLabel || 'Harga'} (${selectedInstrument.currency})`;
         const qtyLots = Number(inputOrderQty.value);
         const price = type === 'MARKET' ? Number(selectedInstrument.currentPriceRaw) : Number(inputOrderLimit.value);
         const reviewButton = document.getElementById('btn-submit-order');
         reviewButton.textContent = side === 'SELL' ? 'Tinjau jual' : side === 'BUY' ? 'Tinjau beli' : 'Pilih beli atau jual';
+        if (clockSyncRunning || clockSyncBlocked) {
+            reviewButton.disabled = true;
+            estTotalDisplay.textContent = clockSyncRunning ? 'Memperbarui estimasi…' : 'Estimasi belum tersedia.';
+            if (clockSyncRunning && !orderEstimateWaiting) {
+                orderEstimateWaiting = true;
+                clockSyncPromise.then(() => {
+                    orderEstimateWaiting = false;
+                    if (orderModal.classList.contains('active')) updateOrderEstimate();
+                }, error => {
+                    orderEstimateWaiting = false;
+                    if (orderModal.classList.contains('active')) {
+                        updateOrderEstimate();
+                        document.getElementById('order-error').textContent = error.message;
+                    }
+                });
+            }
+            return;
+        }
+        const cur = selectedInstrument.currency || 'IDR';
+        let cashObj = null;
+        if (currentAccount?.id === latestSnapshot?.personalAccount?.id) {
+            cashObj = latestSnapshot?.personalAccount?.cash?.[cur];
+        } else if (currentAccount) {
+            try { cashObj = bridgeResult('getPortfolio', currentAccount.id)?.cash?.[cur]; }
+            catch (error) { /* The quote below reports actionable domain failures. */ }
+        }
+        document.getElementById('order-cash-avail').textContent = cashObj?.available || '-';
+        document.getElementById('order-cash-reserved').textContent = cashObj?.reserved || '-';
         reviewButton.disabled = !side || !currentAccount || !Number.isSafeInteger(qtyLots) || qtyLots <= 0 || !(price > 0);
         if (reviewButton.disabled) { estTotalDisplay.textContent = 'Pilih sisi dan isi jumlah yang valid.'; return; }
         const draft = {accountId: currentAccount.id, instrumentId: selectedInstrument.id, side, type,
@@ -9526,9 +10339,9 @@
             const quote = bridgeResult('previewOrder', JSON.stringify(draft));
             const cashLabel = draft.leverageMultiplier
                 ? `Modal sendiri ${formatMoney(quote.ownCashRaw, quote.currency)}`
-                : `Estimasi kas ${side === 'BUY' ? 'keluar' : 'masuk'}: ${quote.estimatedCashImpact}`;
+                : side === 'BUY' ? `Kas diperlukan ${quote.requiredCash}` : `Estimasi penerimaan saat ini ${quote.estimatedCashImpact}`;
             estTotalDisplay.replaceChildren(node('strong', '', cashLabel),
-                node('small', '', `Biaya ${quote.estimatedFee} · Kas tersedia ${quote.availableCash} · Perkiraan terisi ${quote.estimatedFillQuantity} saham`));
+                node('small', '', `Perkiraan terisi sekarang ${quote.estimatedFillQuantity} saham · biaya ${quote.estimatedFee}`));
             if (draft.leverageMultiplier) estTotalDisplay.append(node('small', '',
                 `Pinjaman ${formatMoney(quote.marginPrincipalRaw, quote.currency)} · bunga 0,02% per hari game`));
         } catch (error) {
@@ -9536,34 +10349,44 @@
             estTotalDisplay.textContent = error.message || 'Estimasi belum dapat dimuat. Periksa input kembali.';
         }
     }
-    document.querySelectorAll('input[name="order-type"]').forEach(option => option.addEventListener('change', updateOrderEstimate));
+    document.querySelectorAll('input[name="order-type"]').forEach(option => option.addEventListener('change', () => {
+        const type = selectedOrderType();
+        const conditional = type === 'STOP_LOSS' || type === 'TAKE_PROFIT';
+        const sell = document.querySelector('.side-btn[data-side="SELL"]');
+        if (type !== 'MARKET' && (conditional || sell.classList.contains('active'))) inputOrderLimit.value = '';
+        if (conditional && !sell.classList.contains('active')) sell.click();
+        else updateOrderEstimate();
+        orderTypesDialog.close();
+    }));
 
+    document.querySelectorAll('input[name="order-type"]').forEach(option => option.addEventListener('click', () => orderTypesDialog.close()));
     inputOrderQty.addEventListener('input', updateOrderEstimate);
     inputOrderLimit.addEventListener('input', updateOrderEstimate);
 
-    // Tombol Cepat Porsi Modal (25%, 50%, 75%, MAX)
-    document.querySelectorAll('.btn-order-pct').forEach(btn => {
-        btn.addEventListener('click', () => {
-            if (!selectedInstrument) return;
-            const pct = Number(btn.dataset.pct) || 100;
-            const selectedSide = document.querySelector('.side-btn.active');
-            const side = selectedSide?.dataset.side;
-            if (!side || !currentAccount) { document.getElementById('order-error').textContent = 'Pilih akun dan sisi order terlebih dahulu.'; return; }
-            try {
-                const multiplier = leverageLabel.hidden ? 1 : Number(leverageSelect.value);
-                const capacity = multiplier > 1
-                    ? bridgeResult('getLeveragedOrderCapacity', currentAccount.id, selectedInstrument.id, multiplier)
-                    : bridgeResult('getOrderCapacity', currentAccount.id, selectedInstrument.id, side, selectedOrderType(), inputOrderLimit.value);
-                const maxL = Number(capacity.maxLots) || 0;
-                const calcLots = Math.floor(maxL * pct / 100);
-                inputOrderQty.value = (maxL >= 1 && calcLots === 0) ? 1 : calcLots;
-                document.getElementById('order-error').textContent = Number(inputOrderQty.value) === 0 ? 'Saldo belum mencukupi untuk memesan 1 lot.' : '';
-            } catch (error) {
-                inputOrderQty.value = 0;
-                document.getElementById('order-error').textContent = error.message;
-            }
+    let orderCapacityRequest = 0;
+    document.getElementById('order-percent').addEventListener('input', async event => {
+        const request = ++orderCapacityRequest, instrument = selectedInstrument;
+        const ticketVersion = orderTicketVersion;
+        const side = document.querySelector('.side-btn.active')?.dataset.side;
+        const accountId = currentAccount?.id;
+        const type = selectedOrderType(), limitPrice = inputOrderLimit.value, previousQuantity = inputOrderQty.value;
+        const multiplier = leverageLabel.hidden ? 1 : Number(leverageSelect.value);
+        const pct = Number(event.target.value);
+        document.getElementById('order-percent-label').value = pct + '%';
+        try {
+            if (clockSyncRunning) await clockSyncPromise;
+            if (request !== orderCapacityRequest || !instrument || ticketVersion !== orderTicketVersion || !side || !accountId
+                    || clockSyncBlocked || accountId !== currentAccount?.id || type !== selectedOrderType()
+                    || limitPrice !== inputOrderLimit.value || previousQuantity !== inputOrderQty.value
+                    || side !== document.querySelector('.side-btn.active')?.dataset.side
+                    || multiplier !== (leverageLabel.hidden ? 1 : Number(leverageSelect.value))) return;
+            const capacity = multiplier > 1
+                ? bridgeResult('getLeveragedOrderCapacity', accountId, instrument.id, multiplier)
+                : bridgeResult('getOrderCapacity', accountId, instrument.id, side, type, limitPrice);
+            const max = Number(capacity.maxLots) || 0;
+            inputOrderQty.value = Math.floor(max * pct / 100);
             updateOrderEstimate();
-        });
+        } catch (error) { document.getElementById('order-error').textContent = error.message; }
     });
 
     document.querySelectorAll('.side-btn').forEach(btn => {
@@ -9575,8 +10398,10 @@
         });
     });
 
-    document.getElementById('btn-submit-order').addEventListener('click', () => {
-        if (!selectedInstrument) return;
+    document.getElementById('btn-submit-order').addEventListener('click', async () => {
+        const ticketVersion = orderTicketVersion;
+        if (clockSyncRunning) { try { await clockSyncPromise; } catch (error) { document.getElementById('order-error').textContent = error.message; return; } }
+        if (!selectedInstrument || ticketVersion !== orderTicketVersion || clockSyncBlocked) return;
         const selectedSide = document.querySelector('.side-btn.active');
         const errorDisplay = document.getElementById('order-error');
         if (!selectedSide) { errorDisplay.textContent = 'Pilih beli atau jual terlebih dahulu.'; errorDisplay.focus(); return; }
@@ -9634,8 +10459,10 @@
         const chip = document.getElementById('chip-filter-' + k);
         if (chip) {
             chip.onclick = () => {
-                document.querySelectorAll('.filter-chips-bar .subtab-pill').forEach(b => b.classList.remove('active'));
-                chip.classList.add('active');
+                document.querySelectorAll('.market-filter-card [data-filter]').forEach(button => {
+                    button.classList.toggle('active', button === chip);
+                    button.setAttribute('aria-pressed', String(button === chip));
+                });
                 const exSelect = document.getElementById('filter-exchange-select');
                 const listSelect = document.getElementById('filter-list-select');
                 if (k === 'all') { if (exSelect) exSelect.value = ''; if (listSelect) listSelect.value = 'all'; }
@@ -9694,7 +10521,8 @@
                         try {
                             const result = JSON.parse(bridge.claimMission(mission.id));
                             const receipt = showFlow('Hasil klaim misi', true);
-                            flowText(receipt, 'Status', result.success ? result.status : 'DITOLAK');
+                            const status = flowText(receipt, 'Status', result.success ? result.status : 'DITOLAK');
+                            if (result.success) playUiAccent(status);
                             flowText(receipt, 'Akun', `${currentAccount.name} (${currentAccount.id})`);
                             flowText(receipt, 'Misi', mission.id);
                             flowText(receipt, 'Imbalan misi', result.reward);
@@ -9713,12 +10541,14 @@
         refreshSnapshot();
         if (latestSnapshot && latestSnapshot.recoveryRequired) return;
         const panel = showFlow('Laporan tersimpan');
+        playUiEntrance(panel, 160, 0);
         if (!bridge.getSessionReports) { flowText(panel, 'Laporan', 'Laporan belum dapat dimuat.'); return; }
         try {
             const reports = JSON.parse(bridge.getSessionReports());
             if (!reports.length) flowText(panel, 'Laporan', 'Belum ada hari yang ditutup. Membuka halaman ini tidak menutup sesi.');
             reports.forEach(report => flowButton(panel, `Laporan ${report.date} · ${report.investmentPnL}`, () => {
                 const detail = showFlow('Laporan hari');
+                playUiEntrance(detail, 160, 0);
                 flowText(detail, 'Tanggal / akun', `${report.date} / ${report.accountId}`);
                 flowText(detail, 'NAV awal', report.startingNetWorth);
                 flowText(detail, 'NAV akhir sebelum gaji penutupan', report.endingNetWorth);
@@ -9735,7 +10565,8 @@
 
     function openEntryPicker() {
         const panel = showFlow('Mulai & kelola permainan');
-        flowText(panel, 'Informasi', 'Kelola sesi permainan trading saham. Anda dapat melanjutkan checkpoint aktif, memulai karir baru, atau mempelajari tutorial interaktif.');
+        playUiEntrance(panel, 160, 0);
+        flowText(panel, 'Informasi', 'Kelola sesi permainan trading saham. Anda dapat melanjutkan checkpoint aktif, memulai karir baru, atau mempelajari panduan bermain.');
 
         const slotSection = document.createElement('section');
         slotSection.className = 'card';
@@ -9778,17 +10609,19 @@
         tutSection.className = 'card';
         const tutTitle = document.createElement('h2');
         tutTitle.className = 'card-title';
-        tutTitle.textContent = 'Panduan & tutorial interaktif';
+        tutTitle.textContent = 'Panduan Bermain & Bantuan';
         tutSection.append(tutTitle);
         flowText(tutSection, 'Tutorial', 'Pelajari alur pasar, pembacaan order book, tiket beli/jual, mitigasi risiko, dan evaluasi harian.');
-        flowButton(tutSection, 'Buka panduan tutorial trading', () => {
+        flowButton(tutSection, 'Buka panduan bermain', () => {
             openTutorialModal();
         });
         panel.append(tutSection);
     }
 
     function openNewGameModal() {
+        if (deferViewRead(openNewGameModal, ...arguments)) return;
         const panel = showFlow('Mulai permainan baru', true);
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Peringatan', 'Memulai permainan baru akan mereset kas, portofolio, dan slot simpanan lokal ke kondisi awal.');
 
         const formCard = document.createElement('section');
@@ -9806,9 +10639,9 @@
         capitalSelect.className = 'input-field';
 
         [
-            { value: '25000000', label: 'Rp 25.000.000 · modal kecil' },
-            { value: '50000000', label: 'Rp 50.000.000 · modal standar' },
-            { value: '100000000', label: 'Rp 100.000.000 · modal besar' }
+            { value: '10000000', label: 'Rp 10.000.000 · Mode Penantang (Hard)' },
+            { value: '50000000', label: 'Rp 50.000.000 · Mode Standar (Normal)' },
+            { value: '250000000', label: 'Rp 250.000.000 · Mode Taipan Warisan (Sultan)' }
         ].forEach(opt => {
             const el = document.createElement('option');
             el.value = opt.value;
@@ -9853,7 +10686,8 @@
     }
 
     function openAbsenceReportModal(report) {
-        if (!report || !report.daysAbsent || report.daysAbsent <= 0) return;
+        if (deferViewRead(openAbsenceReportModal, ...arguments)) return;
+        if (!report || !(Number(report.daysAbsent) > 0 || report.companyOnly)) return;
         const panel = showFlow('Laporan Ketidakhadiran', true);
 
         const card = node('section', 'card');
@@ -9862,7 +10696,7 @@
         const pnlPositive = report.pnlPositive !== false && !String(report.pnl).startsWith('-');
         const pnlColor = pnlPositive ? 'var(--positive)' : 'var(--negative)';
 
-        card.innerHTML = `
+        if (!report.companyOnly) card.innerHTML = `
             <div style="font-size:2.2rem; margin-bottom:6px;">🏛️</div>
             <h2 style="color:#FFF; font-size:1.25rem; margin-bottom:4px;">Laporan Ketidakhadiran Direksi</h2>
             <p style="color:var(--text-secondary); font-size:0.82rem; margin-bottom:14px;">
@@ -9882,9 +10716,19 @@
             <div style="background:rgba(0,0,0,0.25); border-radius:8px; padding:10px 12px; font-size:0.78rem; color:var(--text-secondary); text-align:left; margin-bottom:14px;">
                 • Kas likuid saat ini: <strong style="color:var(--text);">${report.cashAvailable || 'Tersedia'}</strong><br>
                 • Transaksi order pasar dan fluktuasi harga telah diselaraskan.<br>
-                • Seluruh dividen dan laba anak usaha telah otomatis terkredit.
             </div>
         `;
+
+        if (Number(report.companyOperations?.days) > 0) {
+            const businessReport = node('details');
+            businessReport.open = report.companyOnly === true;
+            businessReport.append(node('summary', '', 'Ringkasan selama pergi'));
+            if (report.companyOperations.startDate && report.companyOperations.endDate)
+                flowText(businessReport, 'Periode usaha', `${report.companyOperations.startDate} → ${report.companyOperations.endDate}`);
+            flowText(businessReport, 'Hari usaha diproses', String(report.companyOperations.days) + ' hari');
+            flowText(businessReport, 'Arus kas operasi', companyCashflowLabel(report.companyOperations));
+            card.append(businessReport);
+        }
 
         const btnRow = node('div');
         btnRow.style.cssText = 'display:flex; gap:10px; flex-direction:column;';
@@ -9909,22 +10753,27 @@
 
         card.append(btnRow);
         panel.append(card);
+        playUiEntrance(card);
     }
 
     function checkAndShowAbsenceReport() {
+        if (flowPanel || clockSyncRunning || startupPending || clockSyncBlocked) return;
         if (!bridge.getAbsenceReport) return;
         try {
             const raw = bridge.getAbsenceReport();
             if (!raw) return;
             const rep = JSON.parse(raw);
-            if (rep && rep.hasReport && !rep.silent && Number(rep.daysAbsent) > 0) {
-                setTimeout(() => openAbsenceReportModal(rep), 300);
+            if (rep && rep.hasReport && !rep.silent && (Number(rep.daysAbsent) > 0 || rep.companyOnly)) {
+                setTimeout(() => { if (!flowPanel) openAbsenceReportModal(rep); }, 300);
             }
         } catch(e) {}
     }
 
     function openWelcomeModal() {
+        if (deferViewRead(openWelcomeModal, ...arguments)) return;
+        if (flowPanel) return;
         const panel = showFlow('Selamat Datang di Game Saham');
+        playUiEntrance(panel, 160, 0);
         const hero = node('section', 'card');
         hero.style.cssText = 'background:linear-gradient(135deg,#2A2117 0%,#171513 100%); border:1.5px solid rgba(212,175,55,0.4); text-align:center; padding:20px;';
         hero.innerHTML = `
@@ -9956,7 +10805,9 @@
     }
 
     function openInteractiveTutorialModal() {
+        if (deferViewRead(openInteractiveTutorialModal, ...arguments)) return;
         const panel = showFlow('Panduan tutorial interaktif');
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Pengantar', 'Pelajari alur trading dan karier. Hasil transaksi bergantung pada harga, likuiditas, biaya dan keputusanmu.');
 
         const steps = [
@@ -10002,7 +10853,7 @@
             },
             {
                 step: '5. Penutupan Hari Otomatis & Rekapitulasi Karir',
-                desc: 'Bursa IDX buka 24 jam setiap hari game. Hari pasar dan mutasi perdagangan bergulir secara otomatis 24× tanpa perlu penutupan manual; rekapitulasi gaji, bunga harian, dan evaluasi karir langsung diproses otomatis saat pergantian hari.',
+                desc: 'Bursa IDX buka 24 jam setiap hari game. Hari pasar dan mutasi perdagangan bergulir secara otomatis 48× tanpa perlu penutupan manual; rekapitulasi gaji, bunga harian, dan evaluasi karir langsung diproses otomatis saat pergantian hari.',
                 action: 'Lihat Evaluasi Karir & Misi',
                 handler: () => {
                     closeFlow();
@@ -10029,7 +10880,9 @@
     if (entryGameBtn) entryGameBtn.addEventListener('click', openEntryPicker);
 
     function openAchievementsModal() {
+        if (deferViewRead(openAchievementsModal)) return;
         const panel = showFlow('Level & Pencapaian');
+        playUiEntrance(panel, 160, 0);
         if (!bridge.getPlayerProgress) {
             flowText(panel, 'Progres', 'Progres pemain belum dapat dimuat.');
             return;
@@ -10108,62 +10961,15 @@
     }
 
     function openAvatarCustomizerModal() {
-        const panel = showFlow('Kustomisasi Avatar & Bingkai');
-        flowText(panel, 'Identitas & Profil Prestise', 'Pilih foto avatar investor dan bingkai unik untuk memperindah tampilan profil trader Anda.');
-
-        const avatars = [
-            { id: 'avatar_trader_muda.png', name: 'Trader Muda Ambisius', rarity: 'Umum' },
-            { id: 'avatar_analis_senior.png', name: 'Analis Senior Wall St', rarity: 'Tidak Umum' },
-            { id: 'avatar_fund_maestro.png', name: 'Hedge Fund Maestro', rarity: 'Langka' },
-            { id: 'avatar_taipan_sultan.png', name: 'Taipan Sultan Nusantara', rarity: 'Legendaris' }
-        ];
-
-        const frames = [
-            { id: 'frame_steel.png', name: 'Baja Klasik Halus', rarity: 'Umum' },
-            { id: 'frame_bronze_champ.png', name: 'Perunggu Juara Liga', rarity: 'Tidak Umum' },
-            { id: 'frame_gold_tycoon.png', name: 'Emas Manajer Konglomerat', rarity: 'Langka' },
-            { id: 'frame_emperor_dragon.png', name: 'Naga Emas Kaisar', rarity: 'Legendaris' }
-        ];
-
-        const avCard = node('section', 'card');
-        avCard.append(node('h3', '', 'Pilihan Avatar Investor'));
-        avatars.forEach(a => {
-            const row = node('div', 'data-row');
-            row.style.cursor = 'pointer';
-            row.style.padding = '8px 0';
-            row.append(node('span', '', `${a.name} (${a.rarity})`), node('strong', '', 'Pasang'));
-            row.onclick = () => {
-                if (bridge.equipCosmetic) {
-                    bridge.equipCosmetic('AVATAR', a.id);
-                    alert(`Avatar ${a.name} berhasil dipasang!`);
-                    refreshSnapshot();
-                }
-            };
-            avCard.append(row);
-        });
-        panel.append(avCard);
-
-        const frCard = node('section', 'card');
-        frCard.append(node('h3', '', 'Pilihan Bingkai Ornamen'));
-        frames.forEach(f => {
-            const row = node('div', 'data-row');
-            row.style.cursor = 'pointer';
-            row.style.padding = '8px 0';
-            row.append(node('span', '', `${f.name} (${f.rarity})`), node('strong', '', 'Pasang'));
-            row.onclick = () => {
-                if (bridge.equipCosmetic) {
-                    bridge.equipCosmetic('FRAME', f.id);
-                    alert(`Bingkai ${f.name} berhasil dipasang!`);
-                    refreshSnapshot();
-                }
-            };
-            frCard.append(row);
-        });
-        panel.append(frCard);
+        if (deferViewRead(openAvatarCustomizerModal, ...arguments)) return;
+        openAvatarPickerModal('frame');
     }
 
-    function openResearchBoostersModal() {
-        const panel = showFlow('Kartu Booster Trading');
+    function openResearchBoostersModal(changedBoosterId = null) {
+        if (deferViewRead(openResearchBoostersModal, changedBoosterId)) return;
+        const panel = showFlow('Fasilitas Trading');
+        if (changedBoosterId == null) playUiEntrance(panel, 160, 0);
+        panel.append(node('p', 'notice', 'Fasilitas tambahan untuk aktivitas trading. Periksa manfaat dan sisa penggunaan sebelum mengaktifkan.'));
 
         if (!bridge.getResearchBoosters) {
             flowText(panel, 'Status', 'Layanan kartu booster belum tersedia.');
@@ -10174,49 +10980,62 @@
             const boosters = JSON.parse(bridge.getResearchBoosters());
             boosters.forEach(b => {
                 const card = document.createElement('section');
-                card.className = 'card booster-card';
-                card.style.cssText = 'margin-bottom:12px; border:1px solid rgba(0, 229, 255, 0.35); background:linear-gradient(135deg, rgba(0, 229, 255, 0.08) 0%, rgba(18, 23, 40, 0.95) 100%); border-radius:12px; padding:14px;';
+                card.className = 'booster-card';
+                card.style.cssText = 'margin:0; padding:20px 0; border-bottom:1px solid var(--border);';
+                const labels = {
+                    NEWS_ACCURACY: ['Analisis berita', 'Riset analis tambahan'],
+                    FEE_DISCOUNT: ['Biaya transaksi', 'Bebas komisi broker'],
+                    MARGIN_EXPAND: ['Pembiayaan', 'Tambahan plafon pinjaman']
+                };
+                const [category, title] = labels[b.type] || ['Fasilitas trading', b.title];
+                // ponytail: only the fee benefit has an economic consumer in this source snapshot.
+                const supported = b.type === 'FEE_DISCOUNT';
+                const state = !supported ? 'Belum tersedia' : b.remainingUses <= 0 ? 'Habis' : b.isActive ? 'Aktif' : 'Siap digunakan';
 
                 card.innerHTML = `
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                        <span class="m-tag neutral" style="font-size:0.68rem; font-weight:700;">${b.type}</span>
-                        <span class="m-tag ${b.isActive ? 'pos' : 'neutral'}" style="font-size:0.68rem; font-weight:700;">${b.isActive ? '⚡ AKTIF' : 'TERSEDIA'}</span>
+                        <span style="color:var(--text-secondary);">${category}</span>
+                        <span style="color:${supported && b.isActive ? 'var(--positive)' : 'var(--text-secondary)'};">${state}</span>
                     </div>
-                    <h3 style="font-size:1.05rem; color:#FFF; font-weight:700; margin:0 0 6px;">${b.title}</h3>
-                    <p style="font-size:0.78rem; color:var(--text-secondary); margin:0 0 8px; line-height:1.4;">${b.description}</p>
-                    <div style="font-size:0.74rem; color:var(--gold);">Sisa Penggunaan: <b>${b.remainingUses} kali pakai</b></div>
+                    <h3 style="font-size:1.05rem; color:var(--text); font-weight:700; margin:10px 0;">${title}</h3>
+                    <p style="color:var(--text-secondary); margin:0 0 12px; line-height:1.5;">${supported ? 'Komisi broker dibebaskan untuk order berikutnya. Pajak penjualan tetap berlaku.' : 'Efek fasilitas ini belum diterapkan pada perhitungan game.'}</p>
+                    ${supported ? `<div class="section-heading"><span>Sisa penggunaan</span><strong>${b.remainingUses} order</strong></div>` : ''}
                 `;
 
-                if (!b.isActive && b.remainingUses > 0) {
+                if (supported && !b.isActive && b.remainingUses > 0) {
                     const actBtn = document.createElement('button');
                     actBtn.className = 'btn-primary';
                     actBtn.style.cssText = 'width:100%; min-height:40px; margin-top:10px; font-weight:700; font-size:0.8rem;';
-                    actBtn.textContent = 'Gunakan Booster Sekarang';
+                    actBtn.textContent = 'Aktifkan bebas komisi';
                     actBtn.onclick = () => {
                         try {
-                            const res = JSON.parse(bridge.activateResearchBooster(b.boosterId));
-                            alert(`Booster ${b.title} berhasil diaktifkan!`);
+                            bridgeResult('activateResearchBooster', b.boosterId);
+                            showGameToast('success', 'Fasilitas aktif', 'Bebas komisi broker telah diaktifkan.');
                             refreshSnapshot();
-                            openResearchBoostersModal();
+                            openResearchBoostersModal(b.boosterId);
                         } catch(err) { alert('Gagal mengaktifkan booster: ' + err.message); }
                     };
                     card.appendChild(actBtn);
-                } else if (b.isActive) {
+                } else if (supported && b.isActive) {
                     const activeP = document.createElement('p');
                     activeP.style.cssText = 'color:var(--positive); font-weight:700; font-size:0.78rem; margin-top:8px;';
-                    activeP.textContent = '⚡ Booster sedang aktif pada sesi pasar ini!';
+                    activeP.textContent = 'Diterapkan otomatis pada order berikutnya.';
                     card.appendChild(activeP);
                 }
 
                 panel.appendChild(card);
+                if (changedBoosterId === b.boosterId && b.isActive) playUiAccent(card);
             });
         } catch(e) {
             flowText(panel, 'Galat', e.message);
         }
     }
 
-    function openTechTreeModal() {
+    function openTechTreeModal(changedNodeId = null) {
+        if (deferViewRead(openTechTreeModal, changedNodeId)) return;
         const panel = showFlow('Teknologi & Automasi Trading');
+        if (changedNodeId == null) playUiEntrance(panel, 160, 0);
+        panel.append(node('p', 'notice', 'Buka teknologi untuk membantu analisis harga, mengurangi komisi broker, atau menambah kapasitas dana kelolaan. Biaya riset dibayar satu kali saat teknologi dibuka.'));
 
         if (!bridge.getTechTree) {
             flowText(panel, 'Status', 'Layanan teknologi trading belum tersedia.');
@@ -10226,18 +11045,38 @@
         try {
             const nodes = JSON.parse(bridge.getTechTree());
             nodes.forEach(n => {
+                const detail = {
+                    'TECH-ALGO-1': 'Membuka sinyal beli, jual, atau tahan berdasarkan perubahan harga harian.',
+                    'TECH-ALGO-2': 'Menambah kepekaan sinyal algoritma terhadap perubahan harga harian.',
+                    'TECH-EFF-1': 'Mengurangi komisi broker secara otomatis pada transaksi saham.',
+                    'TECH-SCALE-1': 'Menambah kapasitas dana kelolaan pada mandat klien.'
+                };
+                const catMap = {
+                    'ALGO': 'Algoritma Trading',
+                    'ALGORITHM': 'Algoritma Trading',
+                    'EFF': 'Efisiensi Biaya',
+                    'EFFICIENCY': 'Efisiensi Biaya',
+                    'SCALE': 'Skala Dana Kelolaan'
+                };
+                const catLabel = catMap[n.category] || n.category || 'Teknologi';
+                const benefit = {
+                    SIGNAL_ACCURACY: 'Akurasi sinyal trading',
+                    BROKER_FEE_REDUCTION: 'Diskon komisi broker',
+                    AUM_CAPACITY_BOOST: 'Tambahan kapasitas dana kelolaan'
+                };
                 const card = document.createElement('section');
                 card.className = 'card tech-node-card';
                 card.style.cssText = 'margin-bottom:12px; border:1px solid rgba(153, 69, 255, 0.35); background:linear-gradient(135deg, rgba(153, 69, 255, 0.08) 0%, rgba(18, 23, 40, 0.95) 100%); border-radius:12px; padding:14px;';
 
                 card.innerHTML = `
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                        <span class="m-tag neutral" style="font-size:0.68rem; font-weight:700;">TIER ${n.tierLevel} · ${n.category}</span>
+                        <span class="m-tag neutral" style="font-size:0.68rem; font-weight:700;">Tier ${n.tierLevel} · ${catLabel}</span>
                         <span class="m-tag ${n.isUnlocked ? 'pos' : 'neutral'}" style="font-weight:700;">${n.isUnlocked ? '✓ TERBUKA' : 'TERKUNCI'}</span>
                     </div>
                     <h3 style="font-size:1.05rem; color:#FFF; font-weight:700; margin:0 0 6px;">${n.nodeName}</h3>
+                    <p style="color:var(--text-secondary);line-height:1.5;margin:8px 0 12px;">${detail[n.nodeId] || 'Manfaat teknologi mengikuti efek yang tercantum di bawah.'}</p>
                     <div style="background:rgba(20,241,149,0.1); border:1px solid rgba(20,241,149,0.25); border-radius:8px; padding:6px 10px; margin-bottom:8px; font-size:0.75rem; color:var(--positive);">
-                        ✨ <b>Efek:</b> +${n.statBonusValue}% (${n.statBonusType})
+                        <b>${benefit[n.statBonusType] || 'Manfaat teknologi'}:</b> ${n.statBonusType === 'BROKER_FEE_REDUCTION' ? '' : '+'}${n.statBonusValue}%
                     </div>
                     <div style="font-size:0.78rem; color:var(--text-secondary);">Biaya Riset: <b style="color:var(--gold);">${n.upgradeCost}</b></div>
                 `;
@@ -10256,21 +11095,24 @@
                             }
                             alert(`Teknologi ${res.nodeName || n.name} berhasil diaktifkan!`);
                             refreshSnapshot();
-                            openTechTreeModal();
+                            openTechTreeModal(n.nodeId);
                         } catch(err) { alert('Gagal: ' + err.message); }
                     };
                     card.appendChild(upBtn);
                 }
 
                 panel.appendChild(card);
+                if (changedNodeId === n.nodeId && n.isUnlocked) playUiAccent(card);
             });
         } catch(e) {
             flowText(panel, 'Galat', e.message);
         }
     }
 
-    function openHeadhuntingModal() {
+    function openHeadhuntingModal(changedCandidateId = null) {
+        if (deferViewRead(openHeadhuntingModal, changedCandidateId)) return;
         const panel = showFlow('Bursa Rekrutmen Eksekutif');
+        if (changedCandidateId == null) playUiEntrance(panel, 160, 0);
         flowText(panel, 'Rekrutmen Eksekutif', 'Rekrut manajer investasi bintang untuk mendongkrak return bisnis Anda.');
 
         if (!bridge.getHeadhuntingCandidates) {
@@ -10310,7 +11152,7 @@
                             }
                             showGameToast('success', 'Staf Berhasil Direkrut!', `${res.name || c.name} berhasil dibajak ke firma Anda.`);
                             refreshSnapshot();
-                            openHeadhuntingModal();
+                            openHeadhuntingModal(c.candidateId);
                         } catch(err) {
                             showGameToast('info', 'Gagal Membajak Staf', err.message);
                         }
@@ -10319,6 +11161,7 @@
                 }
 
                 panel.appendChild(card);
+                if (changedCandidateId === c.candidateId && c.isHired) playUiAccent(card);
             });
         } catch(e) {
             flowText(panel, 'Galat', e.message);
@@ -10326,7 +11169,9 @@
     }
 
     function openDailyStreakModal() {
+        if (deferViewRead(openDailyStreakModal, ...arguments)) return;
         const panel = showFlow('Disiplin Harian & Bonus');
+        playUiEntrance(panel, 160, 0);
         flowText(panel, 'Bonus Kehadiran', 'Masuk dan bertransaksi setiap sesi bursa untuk bonus modal harian hingga 2x lipat.');
 
         if (!bridge.getDailyStreak) {
@@ -10352,6 +11197,7 @@
     }
 
     function openSectorDominanceModal() {
+        if (deferViewRead(openSectorDominanceModal, ...arguments)) return;
         const panel = showFlow('Dominasi Sektor Industri');
         flowText(panel, 'Dominasi Industri', 'Kuasai >25% saham satu sektor untuk diskon komisi 25% dan hak veto.');
 
@@ -10400,32 +11246,36 @@
         });
     }
 
-    function openReservedCashAllocationModal() {
+    function openReservedCashAllocationModal(accountId = currentAccount?.id) {
+        if (deferViewRead(openReservedCashAllocationModal, ...arguments)) return;
         refreshSnapshot();
+        const account = latestSnapshot?.tradingAccounts?.find(a => a.id === accountId);
         const panel = showFlow('Rincian Dana Tertahan');
-        flowText(panel, 'Dana Tertahan', 'Kas atau efek yang sedang dicadangkan untuk order antrean aktif, penawaran korporasi, atau transaksi in-flight.');
+        flowText(panel, 'Dana Tertahan', 'Kas yang sedang dicadangkan untuk pesanan antrean saham, pemesanan IPO, atau alokasi reksa dana.');
         let reservedTotal = 'Rp 0';
         try {
-            if (currentAccount) {
-                const portRes = bridgeResult('getPortfolio', currentAccount.id);
+            if (account) {
+                const portRes = bridgeResult('getPortfolio', account.id);
                 if (portRes && portRes.cash && portRes.cash.IDR) {
                     reservedTotal = portRes.cash.IDR.reserved || 'Rp 0';
                 }
             }
         } catch(e) {
-            reservedTotal = latestSnapshot?.personalAccount?.cash?.IDR?.reserved || 'Rp 0';
+            reservedTotal = account?.type === 'PERSONAL' ? latestSnapshot?.personalAccount?.cash?.IDR?.reserved : 'Belum tersedia';
         }
         flowText(panel, 'Total Kas Tertahan (IDR)', reservedTotal);
 
-        const listCard = node('section', 'card');
-        listCard.append(node('h2', 'card-title', 'Alokasi per Order Aktif'));
+        let hasAnyAllocation = false;
+
+        // 1. Order Antrean Saham
+        const orderCard = node('section', 'card');
+        orderCard.append(node('h2', 'card-title', '1. Antrean Order Saham'));
         try {
-            if (bridge.getOrders && currentAccount) {
-                const orders = JSON.parse(bridge.getOrders(currentAccount.id, true));
+            if (bridge.getOrders && account) {
+                const orders = JSON.parse(bridge.getOrders(account.id, true));
                 const reservedOrders = orders.filter(o => o.side === 'BUY' && ['OPEN', 'PARTIALLY_FILLED', 'PENDING_TRIGGER'].includes(o.status));
-                if (!reservedOrders.length) {
-                    emptyState(listCard, 'Tidak ada alokasi tertahan', 'Saat ini tidak ada kas yang sedang dicadangkan untuk order.');
-                } else {
+                if (reservedOrders.length > 0) {
+                    hasAnyAllocation = true;
                     reservedOrders.forEach(o => {
                         const row = node('div', 'data-row');
                         row.style.padding = '8px 0';
@@ -10445,20 +11295,114 @@
                         };
                         valDiv.append(btn);
                         row.append(labelDiv, valDiv);
-                        listCard.append(row);
+                        orderCard.append(row);
                     });
+                } else {
+                    orderCard.append(node('p', 'small muted', 'Tidak ada dana tertahan pada antrean order saham.'));
                 }
             }
         } catch(e) {
-            flowText(listCard, 'Gagal memuat alokasi', e.message);
+            flowText(orderCard, 'Gagal memuat order', e.message);
         }
-        panel.append(listCard);
+        panel.append(orderCard);
+
+        // 2. Pemesanan IPO (Khusus Akun Pribadi)
+        if (account?.type === 'PERSONAL') {
+            const ipoCard = node('section', 'card');
+            ipoCard.append(node('h2', 'card-title', '2. Pemesanan Saham IPO'));
+            try {
+                if (bridge.getMyIpoSubscriptions) {
+                    const myIpos = JSON.parse(bridge.getMyIpoSubscriptions() || '[]');
+                    const pendingIpos = myIpos.filter(sub => ['PENDING', 'ALLOTTED'].includes(sub.status) && sub.heldMoney && sub.heldMoney !== 'Rp 0' && sub.heldMoney !== 'Rp0');
+                    if (pendingIpos.length > 0) {
+                        hasAnyAllocation = true;
+                        pendingIpos.forEach(sub => {
+                            const row = node('div', 'data-row');
+                            row.style.padding = '8px 0';
+                            const labelDiv = node('div');
+                            labelDiv.innerHTML = `<strong>IPO ${sub.ticker || sub.ipoId} (${sub.companyName || 'Penawaran'})</strong><br><small style="color:var(--text-secondary);">${sub.orderedLots} lot · Status: ${sub.statusLabel || sub.status}</small>`;
+                            const valDiv = node('div');
+                            valDiv.style.textAlign = 'right';
+                            valDiv.innerHTML = `<strong>${sub.heldMoney}</strong><br>`;
+                            const btn = node('button', 'btn-secondary', 'Lihat IPO');
+                            btn.style.minHeight = '38px';
+                            btn.style.padding = '4px 10px';
+                            btn.style.fontSize = '0.75rem';
+                            btn.onclick = () => openIpoCenter();
+                            valDiv.append(btn);
+                            row.append(labelDiv, valDiv);
+                            ipoCard.append(row);
+                        });
+                    } else {
+                        ipoCard.append(node('p', 'small muted', 'Tidak ada dana tertahan pada pemesanan IPO.'));
+                    }
+                }
+            } catch(e) {
+                flowText(ipoCard, 'Gagal memuat IPO', e.message);
+            }
+            panel.append(ipoCard);
+        }
+
+        // 3. Subscription Reksa Dana Tertahan (Khusus Akun Pribadi)
+        if (account?.type === 'PERSONAL') {
+            const fundCard = node('section', 'card');
+            fundCard.append(node('h2', 'card-title', '3. Pesanan Reksa Dana (Menunggu Cutoff)'));
+            try {
+                if (bridge.getMutualFunds) {
+                    const mfRes = JSON.parse(bridge.getMutualFunds() || '{}');
+                    const allFunds = mfRes.funds || [];
+                    const pendingFundOrders = [];
+                    allFunds.forEach(f => {
+                        (f.orders || []).forEach(o => {
+                            if (o.accountId === account.id && o.side === 'SUBSCRIBE' && Number(o.reservedCash) > 0) {
+                                pendingFundOrders.push({ fundName: f.name, fundId: f.id, ...o });
+                            }
+                        });
+                    });
+                    if (pendingFundOrders.length > 0) {
+                        hasAnyAllocation = true;
+                        pendingFundOrders.forEach(fo => {
+                            const row = node('div', 'data-row');
+                            row.style.padding = '8px 0';
+                            const labelDiv = node('div');
+                            labelDiv.innerHTML = `<strong>${fo.fundName}</strong><br><small style="color:var(--text-secondary);">Subscription · Menunggu Cutoff 16:00 WIB</small>`;
+                            const valDiv = node('div');
+                            valDiv.style.textAlign = 'right';
+                            valDiv.innerHTML = `<strong>${formatMoney(fo.reservedCash)}</strong><br>`;
+                            const btn = node('button', 'btn-secondary', 'Kelola');
+                            btn.style.minHeight = '38px';
+                            btn.style.padding = '4px 10px';
+                            btn.style.fontSize = '0.75rem';
+                            btn.onclick = () => openMyMutualFundsModal();
+                            valDiv.append(btn);
+                            row.append(labelDiv, valDiv);
+                            fundCard.append(row);
+                        });
+                    } else {
+                        fundCard.append(node('p', 'small muted', 'Tidak ada dana tertahan pada pemesanan reksa dana.'));
+                    }
+                }
+            } catch(e) {
+                flowText(fundCard, 'Gagal memuat reksa dana', e.message);
+            }
+            panel.append(fundCard);
+        }
+
+        if (!hasAnyAllocation && reservedTotal === 'Rp 0') {
+            const zeroCard = node('div', 'empty-state');
+            zeroCard.append(node('strong', '', 'Saldo Tertahan Rp 0'), node('p', '', 'Seluruh kas Anda berstatus tersedia dan bebas digunakan untuk bertransaksi.'));
+            panel.prepend(zeroCard);
+        }
+        if (flowOpener?.id === 'home-reserved-cash-btn') {
+            playUiEntrance(panel);
+        }
     }
 
     const resCashBtn = document.getElementById('home-reserved-cash-btn');
     if (resCashBtn) {
-        resCashBtn.addEventListener('click', openReservedCashAllocationModal);
-        resCashBtn.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openReservedCashAllocationModal(); } });
+        const openPersonalReservedCash = () => openReservedCashAllocationModal(latestSnapshot?.personalAccount?.id);
+        resCashBtn.addEventListener('click', openPersonalReservedCash);
+        resCashBtn.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPersonalReservedCash(); } });
     }
 
     const achBtn = document.getElementById('btn-achievements');
@@ -10487,22 +11431,60 @@
     if (insBtn) insBtn.addEventListener('click', openPortfolioInsuranceModal);
 
     const claimSponsorBtn = document.getElementById('btn-claim-sponsor');
-    const handleClaimSponsor = () => {
+    const handleClaimSponsor = async event => {
+        if (sponsorClaimPending) return;
+        if (clockSyncBlocked && !clockSyncRunning) {
+            showGameToast('info', 'Dana Hibah', 'Tunggu penyelarasan progres sebelum mengklaim hibah.');
+            return;
+        }
+        const trigger = event.currentTarget;
+        const requestedRun = latestSnapshot?.runId;
+        const requestTab = currentTab;
+        const requestLayer = flowPanel;
+        const visibilityVersion = uiVisibilityVersion;
+        const priorLabel = claimSponsorBtn?.textContent;
+        const restoreTriggerFocus = document.activeElement === trigger;
+        sponsorClaimPending = true;
+        trigger.disabled = true;
+        if (claimSponsorBtn) {
+            claimSponsorBtn.textContent = 'Sedang mengklaim…';
+            claimSponsorBtn.setAttribute('aria-busy', 'true');
+        }
         try {
+            await paintPendingState();
+            if (clockSyncRunning) await clockSyncPromise;
+            if (document.hidden || currentTab !== requestTab || flowPanel !== requestLayer
+                    || visibilityVersion !== uiVisibilityVersion || clockSyncBlocked || snapshotIsPresentationOnly
+                    || latestSnapshot?.runId !== requestedRun) return;
             const reqId = 'SPONSOR-' + Date.now();
             const res = JSON.parse(bridge.claimDailySponsor ? bridge.claimDailySponsor(JSON.stringify({requestId: reqId})) : '{"success":false,"message":"Fitur belum tersedia"}');
+            if (res.alreadyClaimed && Number.isFinite(res.nextClaimAt)) {
+                latestDailySponsor = { ...latestDailySponsor, alreadyClaimed: true, nextClaimAt: res.nextClaimAt };
+            }
             if (res.success) {
                 showGameToast('success', 'Hibah diklaim', res.message || `${latestDailySponsor?.grantAmountFormatted || 'Dana hibah'} masuk ke kas pribadi.`);
                 refreshSnapshot();
-                if (claimSponsorBtn) {
-                    claimSponsorBtn.disabled = true;
-                    claimSponsorBtn.textContent = 'Sudah Diklaim Hari Ini ✓';
+                if (currentTab === 'beranda' && !flowPanel && !snapshotIsPresentationOnly
+                        && latestSnapshot?.runId === requestedRun && latestSnapshot?.dailySponsor?.alreadyClaimed) {
+                    playUiMotion(document.getElementById('home-net-worth'), [{ opacity: .65 }, { opacity: 1 }], 230);
                 }
             } else {
                 showGameToast('info', 'Dana Hibah', res.message || 'Belum dapat diklaim');
             }
         } catch(e) {
             showGameToast('info', 'Klaim Gagal', e.message);
+        } finally {
+            sponsorClaimPending = false;
+            trigger.disabled = false;
+            if (claimSponsorBtn) {
+                claimSponsorBtn.removeAttribute('aria-busy');
+                claimSponsorBtn.textContent = priorLabel;
+            }
+            updateSponsorCountdown();
+            if (restoreTriggerFocus && !trigger.disabled && document.activeElement === document.body
+                    && !document.hidden && currentTab === requestTab && flowPanel === requestLayer) {
+                trigger.focus({ preventScroll: true });
+            }
         }
     };
     if (claimSponsorBtn) claimSponsorBtn.addEventListener('click', handleClaimSponsor);
@@ -10559,8 +11541,13 @@
     document.getElementById('btn-home-market').addEventListener('click', () => switchTab('pasar'));
     const bNav = document.querySelector('.bottom-nav');
     if (bNav) {
-        const h = bNav.getBoundingClientRect().height;
-        if (h > 0) document.documentElement.style.setProperty('--nav-height', h + 'px');
+        const measureNav = () => {
+            const h = bNav.getBoundingClientRect().height;
+            if (h > 0) document.documentElement.style.setProperty('--nav-height', h + 'px');
+        };
+        measureNav();
+        if (typeof ResizeObserver !== 'undefined') new ResizeObserver(measureNav).observe(bNav);
+        else window.addEventListener('resize', measureNav);
     }
     const scrollContainer = document.querySelector('.app-scroll');
     if (scrollContainer) {
@@ -10575,16 +11562,28 @@
             document.documentElement.classList.add('power-save');
         }
     } catch(e) {}
-    // Instant boot: tampilkan cached snapshot terakhir agar UI langsung terisi, baru sync di belakang
+    clockSyncBlocked = !!bridge.beginClockSync;
+    for (const id of ['home-net-worth', 'header-net-worth', 'home-total-cash', 'home-avail-cash', 'home-reserved-cash']) {
+        const element = document.getElementById(id); if (element) element.textContent = '—';
+    }
+    // Cached data is read-only presentation until the domain publishes a fresh snapshot.
     try {
-        const cached = localStorage.getItem('game_last_snapshot');
-        if (cached) {
-            const snap = JSON.parse(cached);
-            if (snap && snap.personalAccount) refreshSnapshot(snap);
-        }
-    } catch(e) {}
+        const cached = safeJsonParse(localStorage.getItem('game_last_snapshot'));
+        const snap = cached?.snapshot;
+        if (cached?.format === 1 && typeof cached.runId === 'string' && cached.runId
+                && cached.runId === snap?.runId && cached.gameMode === snap.gameMode && cached.rulesVersion === snap.rulesVersion
+                && ['INTERNAL_MARKET', 'HISTORICAL_REPLAY'].includes(cached.gameMode) && cached.rulesVersion
+                && Number.isFinite(cached.gameTimestamp) && cached.gameTimestamp > 0 && cached.gameTimestamp === snap.clock?.timestamp
+                && Number.isFinite(cached.committedAt) && cached.committedAt > 0
+                && cached.committedAt === snap.saveMetadata?.primaryLastModified && snap.saveMetadata.primaryExists
+                && ['available','total','reserved'].every(key => typeof snap.personalAccount?.cash?.IDR?.[key] === 'string')
+                && Array.isArray(snap.career?.missions) && !snap.recoveryRequired && !snap.financialWritesBlocked) {
+            cachedPresentationProfile = cached.profile || null;
+            refreshSnapshot(snap, true);
+        } else localStorage.removeItem('game_last_snapshot');
+    } catch(e) { try { localStorage.removeItem('game_last_snapshot'); } catch (unavailableCache) {} }
     if (bridge.beginClockSync) requestClockSync(!document.hidden).then(() => { loadHomeMarket(); }).catch(() => {});
-    else { if (bridge.onAppLifecycleChanged) bridge.onAppLifecycleChanged(!document.hidden); refreshSnapshot(); loadHomeMarket(); }
+    else { if (bridge.onAppLifecycleChanged) bridge.onAppLifecycleChanged(!document.hidden); refreshSnapshot(); loadHomeMarket(); checkAndShowAbsenceReport(); }
     try {
         const initTab = new URLSearchParams(window.location.search).get('tab') || window.location.hash.replace('#', '');
         if (initTab) switchTab(initTab);
@@ -10604,8 +11603,6 @@
         const welcomeShown = localStorage.getItem('game_welcome_shown') || urlParams.get('no_welcome');
         if (!welcomeShown) {
             setTimeout(openWelcomeModal, 400);
-        } else {
-            setTimeout(checkAndShowAbsenceReport, 600);
         }
         const stockParam = urlParams.get('stock');
         if (stockParam && bridge.getInstruments) {
@@ -10634,12 +11631,39 @@
         }
     } catch(e) {}
 
+    window.clearNativeSaveFailure = () => {
+        document.getElementById('native-save-warning')?.remove();
+        document.getElementById('clock-error')?.remove();
+    };
+
     window.showNativeSaveFailure = () => {
         if (document.getElementById('native-save-warning')) return;
-        const warning = document.createElement('p');
-        warning.id = 'native-save-warning'; warning.setAttribute('role', 'alert');
+        const warning = document.createElement('div');
+        warning.id = 'native-save-warning';
+        warning.setAttribute('role', 'alert');
         warning.className = 'mock-banner';
-        warning.textContent = 'Progres terakhir belum tersimpan. Buka Pengaturan untuk mencoba simpan ulang.';
+        warning.style.cssText = 'background:rgba(220,38,38,0.95); color:#FFF; padding:10px 14px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; z-index:9999; font-size:0.82rem; border-radius:8px; margin:8px; box-shadow:0 4px 12px rgba(0,0,0,0.4);';
+
+        const textSpan = document.createElement('span');
+        textSpan.textContent = 'Penyimpanan progres tertunda. Salinan game tetap aman di memori sesi.';
+
+        const retryBtn = document.createElement('button');
+        retryBtn.className = 'btn-mini';
+        retryBtn.textContent = 'Coba Simpan Sekarang';
+        retryBtn.style.cssText = 'background:#FFF; color:#B91C1C; font-weight:700; border:none; padding:5px 12px; border-radius:6px; cursor:pointer; white-space:normal; flex-shrink:0;';
+        retryBtn.onclick = () => {
+            retryBtn.disabled = true;
+            retryBtn.textContent = 'Menyimpan…';
+            requestClockSync(true).then(() => {
+                window.clearNativeSaveFailure?.();
+                showGameToast('success', 'Tersimpan', 'Progres permainan berhasil disinkronkan dan disimpan.');
+            }).catch(e => {
+                retryBtn.disabled = false;
+                retryBtn.textContent = 'Coba Lagi';
+                showGameToast('info', 'Penyimpanan Tertunda', 'Penyimpanan belum berhasil: ' + (e.message || 'Coba sesaat lagi'));
+            });
+        };
+        warning.append(textSpan, retryBtn);
         document.body.prepend(warning);
     };
 
@@ -10653,6 +11677,10 @@
     };
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
+            uiVisibilityVersion += 1;
+            homeLevelPending = false;
+            homeMotionNeedsBaseline = true;
+            stopUiMotion();
             autoSaveOnExit();
         } else {
             if (bridge.beginClockSync) {
@@ -10672,6 +11700,7 @@
     window.addEventListener('pagehide', autoSaveOnExit);
     window.addEventListener('beforeunload', autoSaveOnExit);
     setInterval(() => {
+        if (document.hidden || nativeCalendarVisible) return;
         renderFlowingClock();
         updateSponsorCountdown();
         updateNewsEffects();
@@ -10680,7 +11709,7 @@
 
     setInterval(() => {
         try {
-            if (document.hidden || clockSyncRunning) return;
+            if (document.hidden || nativeCalendarVisible || clockSyncRunning) return;
             if (bridge.beginClockSync) {
                 requestClockSync(true).then(() => {
                     document.getElementById('clock-error')?.remove();

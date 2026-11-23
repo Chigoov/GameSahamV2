@@ -190,8 +190,7 @@ public class OrderReceiptActualsTest {
   assertEquals("OPEN", submitted.getString("status"));
   assertTrue(buyer.getReservedCash(Currency.IDR).isPositive());
 
-  g.getClock().advanceGameSeconds(7 * 3600 + 10 * 60);
-  g.closeDayAndAdvance();
+  GameTestSupport.settleNextDay(g);
 
   TradingWebBridge bridge = new TradingWebBridge(g);
   JSONObject receipt = new JSONObject(bridge.getOrderStatus("LIFECYCLE-EXPIRY-REQ"));

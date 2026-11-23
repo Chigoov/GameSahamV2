@@ -513,7 +513,7 @@ public final class RiskComplianceService {
 
         long day = java.time.Instant.ofEpochMilli(timestamp).atZone(java.time.ZoneId.of("Asia/Jakarta")).toLocalDate().toEpochDay();
         Long previous = financingDays.get(account.getId());
-        if (previous != null && day <= previous) return;
+        boolean chargeDaily = previous == null || day > previous;
 
         // 1. Biaya pinjaman short harian (Borrow fee)
         Map<String, ShortPosition> userShorts = shortPositions.get(account.getId());
@@ -523,7 +523,7 @@ public final class RiskComplianceService {
                 Instrument inst = catalog.getById("IDX:" + sp.getTicker());
                 if (inst == null) inst = catalog.getById("US:" + sp.getTicker());
                 BigDecimal px = (inst != null) ? inst.getCurrentPrice().getAmount() : sp.getAverageShortPrice();
-                Money dailyFee = sp.calculateDailyBorrowFee(px);
+                Money dailyFee = chargeDaily ? sp.calculateDailyBorrowFee(px) : Money.zero(sp.getCurrency());
                 if (dailyFee.isPositive()) {
                     Money available = account.getAvailableCash(dailyFee.getCurrency());
                     Money feePaid = available.compareTo(dailyFee) >= 0 ? dailyFee : (available.isPositive() ? available : Money.zero(dailyFee.getCurrency()));
@@ -560,7 +560,7 @@ public final class RiskComplianceService {
                     if (availForArrears.isPositive()) {
                         Money arrearsPaid = availForArrears.compareTo(sp.getAccruedUnpaidFee()) >= 0 ? sp.getAccruedUnpaidFee() : availForArrears;
                         ledger.recordMutation(
-                                "SHORT-ARREARS-PAY-" + sp.getTicker() + "-" + timestamp,
+                                "SHORT-ARREARS-PAY-" + sp.getTicker() + "-" + timestamp + "-" + sp.getAccruedUnpaidFee().getAmount().toPlainString(),
                                 account,
                                 LedgerEntryType.TRANSACTION_FEE,
                                 arrearsPaid,
@@ -580,6 +580,7 @@ public final class RiskComplianceService {
             }
         }
 
+        if (!chargeDaily) return;
         // 2. Bunga harian pinjaman margin: 0,02% dari utang berjalan.
         Map<Currency, Money> debts = marginDebts.get(account.getId());
         if (debts != null) {

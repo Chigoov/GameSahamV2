@@ -248,6 +248,8 @@ public final class CollectionManager {
         if (buy && item.getMaintenanceArrears().isPositive() && !account.getId().equals(item.getOwnerAccountId()))
             throw new IllegalStateException("Tunggakan pemilik sebelumnya belum diselesaikan");
         if (!buy && item.isPledged()) throw new IllegalStateException("Koleksi terikat agunan pinjaman aktif");
+        if (!buy && (item.getCategory() == CollectibleItem.Category.MEMO || item.getBasePrice().isZero()))
+            throw new IllegalStateException("Piala dan memorabilia prestasi tidak dapat dijual kembali");
         Money value = item.getCurrentValuation();
         if (expectedPrice != null && expectedPrice.compareTo(value.getAmount()) != 0) {
             return new JSONObject().put("success", false)
@@ -346,6 +348,21 @@ public final class CollectionManager {
                     "ownerAccountId", "pledgedLoanId", "maintenanceArrears", "lastMaintenanceDay", "transactionReceipts",
                     "valuationRule", "valuationAnchorDay", "valuationAsOfDay", "valuationAnchorPrice"))
                 if (obj.has(field)) restored.put(field, obj.get(field));
+            String previousCategory = obj.optString("category");
+            CollectibleItem.Category category = canonical.getCategory();
+            boolean renamedCategory = ("VEHICLE".equals(previousCategory) && (category == CollectibleItem.Category.MOTOR || category == CollectibleItem.Category.MOBIL))
+                    || ("REAL_ESTATE".equals(previousCategory) && (category == CollectibleItem.Category.RUMAH || category == CollectibleItem.Category.KOMERSIAL))
+                    || ("JEWELRY".equals(previousCategory) && category == CollectibleItem.Category.PERMATA)
+                    || ("ART_AND_WATCHES".equals(previousCategory) && (category == CollectibleItem.Category.JAM || category == CollectibleItem.Category.SENI || category == CollectibleItem.Category.ANTIK));
+            if (renamedCategory && obj.optLong("valuationAnchorDay", Long.MIN_VALUE) != Long.MIN_VALUE) {
+                JSONObject legacy = new JSONObject(restored.toString()).put("category", previousCategory);
+                Money verifiedValue = CollectibleItem.fromJsonObject(legacy).getCurrentValuation();
+                // Validate the old rule before reanchoring the exact value under canonical metadata.
+                restored.put("valuationAnchorDay", obj.getLong("valuationAsOfDay"))
+                        .put("valuationAnchorPrice", verifiedValue.getAmount().toPlainString())
+                        .put("valuationRule", category == CollectibleItem.Category.MOTOR || category == CollectibleItem.Category.MOBIL
+                                ? "CATEGORY_CALENDAR_V2" : "CATEGORY_CALENDAR_V1");
+            }
             CollectibleItem item = CollectibleItem.fromJsonObject(restored);
             JSONObject receipts = restored.optJSONObject("transactionReceipts");
             if (receipts != null) {

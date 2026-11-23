@@ -238,35 +238,47 @@ public final class SaveState {
 
         JsonWriter writer = new JsonWriter(output);
         writer.beginObject();
-        for (Iterator<String> keys = root.keys(); keys.hasNext();) {
-            String key = keys.next();
+        for (String key : sortedKeys(root)) {
             writer.name(key);
             writeJsonValue(writer, root.get(key));
         }
         writer.name("ledger").beginArray();
         for (LedgerEntry entry : ledgerEntries) {
-            JSONObject entryObj = new JSONObject();
-            entryObj.put("id", entry.getId());
-            entryObj.put("timestamp", entry.getTimestamp());
-            entryObj.put("requestId", entry.getRequestId());
-            entryObj.put("accountId", entry.getAccountId());
-            entryObj.put("type", entry.getType().name());
-            entryObj.put("currency", entry.getCurrency().name());
-            entryObj.put("amount", entry.getAmount().getAmount().toPlainString());
-            entryObj.put("isCredit", entry.isCredit());
-            entryObj.put("balanceAfter", entry.getBalanceAfter().getAmount().toPlainString());
-            entryObj.put("description", entry.getDescription());
-            writeJsonValue(writer, entryObj);
+            // Keep canonical key order without allocating and sorting a JSON object for every ledger row.
+            writer.beginObject();
+            writer.name("accountId").value(entry.getAccountId());
+            writer.name("amount").value(entry.getAmount().getAmount().toPlainString());
+            writer.name("balanceAfter").value(entry.getBalanceAfter().getAmount().toPlainString());
+            writer.name("currency").value(entry.getCurrency().name());
+            writer.name("description").value(entry.getDescription());
+            writer.name("id").value(entry.getId());
+            writer.name("isCredit").value(entry.isCredit());
+            writer.name("requestId").value(entry.getRequestId());
+            writer.name("timestamp").value(entry.getTimestamp());
+            writer.name("type").value(entry.getType().name());
+            writer.endObject();
         }
         writer.endArray().endObject();
         writer.flush();
     }
 
+    private static Iterable<String> sortedKeys(JSONObject object) {
+        int size = object.length();
+        if (size == 0) return Collections.emptyList();
+        if (size == 1) return Collections.singletonList(object.keys().next());
+        String[] array = new String[size];
+        int idx = 0;
+        for (Iterator<String> it = object.keys(); it.hasNext();) {
+            array[idx++] = it.next();
+        }
+        Arrays.sort(array);
+        return Arrays.asList(array);
+    }
+
     private static void writeJsonValue(JsonWriter writer, Object value) throws IOException, JSONException {
         if (value instanceof JSONObject object) {
             writer.beginObject();
-            for (Iterator<String> keys = object.keys(); keys.hasNext();) {
-                String key = keys.next();
+            for (String key : sortedKeys(object)) {
                 writer.name(key);
                 writeJsonValue(writer, object.get(key));
             }
@@ -277,8 +289,14 @@ public final class SaveState {
             writer.endArray();
         } else if (value == null || value == JSONObject.NULL) {
             writer.nullValue();
+        } else if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte) {
+            writer.value(((Number) value).longValue());
+        } else if (value instanceof BigDecimal bd) {
+            BigDecimal normalized = bd.stripTrailingZeros();
+            writer.value(normalized.scale() < 0 ? normalized.setScale(0) : normalized);
         } else if (value instanceof Number number) {
-            writer.value(number);
+            BigDecimal normalized = new BigDecimal(number.toString()).stripTrailingZeros();
+            writer.value(normalized.scale() < 0 ? normalized.setScale(0) : normalized);
         } else if (value instanceof Boolean bool) {
             writer.value(bool);
         } else {

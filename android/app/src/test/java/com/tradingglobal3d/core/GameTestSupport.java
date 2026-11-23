@@ -6,6 +6,13 @@ import org.json.JSONObject;
 /** Financial subsystem fixtures start with access; CareerAccessTest tests real progression separately. */
 public final class GameTestSupport {
     private GameTestSupport() { }
+
+    public static com.tradingglobal3d.core.career.DailySessionReport settleNextDay(TradingFacade game) {
+        game.getClock().advanceGameSeconds(86399 - game.getClock().getCurrentTime().toSecondOfDay());
+        game.advanceWorldSecondsForTest(1);
+        var reports = game.getCareerManager().getSessionReports();
+        return reports.get(reports.size() - 1);
+    }
     public static void unlockManager(TradingFacade game) {
         try {
             JSONObject state = game.getCareerManager().exportState();

@@ -227,9 +227,9 @@ public final class NpcAgent {
         } else if (strategy == NpcStrategyType.RETAIL_NOISE) {
             Position pos = account.getPosition(instrument.getId());
 
-            // Investor & Trader Ritel: mengambil likuiditas antrean (taker) untuk membentuk transaksi sah setiap detik
-            long timeBucket = timestamp / 1000L; // bucket per detik (kecepatan pergerakan harga tinggi)
-            int seed = Math.abs(Objects.hash(instrument.getId(), timeBucket, id));
+            // Match the scheduled 15-minute cadence; second buckets alias the activity and direction modulo.
+            long timeBucket = timestamp / (15 * 60 * 1000L);
+            int seed = Math.floorMod(Objects.hash(instrument.getId(), timeBucket, id), Integer.MAX_VALUE);
 
             // SINTESA MODUL 1: 3 Rezim Naluri Bot Pembeli terhadap Nilai Intrinsik (VirCal Gravity)
             BigDecimal intrinsic = instrument.getIntrinsicValue();
@@ -258,14 +258,15 @@ public final class NpcAgent {
 
             // Jika ada sentimen berita aktif, antusiasme transaksi melonjak (90% vs 70%)
             int activityThreshold = Math.abs(newsSentimentImpact) > 0.1 ? 9 : 7;
-            if (seed % 10 < activityThreshold) {
+            if (instrument.getDayVolume() == 0 || seed % 10 < activityThreshold) {
                 boolean isBuy = (seed % 100) < buyProbabilityPercent;
 
                 long lotMultiplier = 20 + (seed % 181);
                 if (isBuy && deeplyUndervalued) {
                     lotMultiplier *= 2;
                 }
-                long qty = Math.max(instrument.getLotSize(), instrument.getLotSize() * lotMultiplier);
+                long qty = instrument.getDayVolume() == 0 ? instrument.getLotSize()
+                        : Math.max(instrument.getLotSize(), instrument.getLotSize() * lotMultiplier);
 
                 if (isBuy) {
                     BigDecimal targetPrice;

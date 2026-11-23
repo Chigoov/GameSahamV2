@@ -91,10 +91,10 @@ public class OwnerAuditRegressionTest {
         assertEquals(start.plusDays(1), game.getClock().getCurrentDate());
         assertEquals(time, game.getClock().getCurrentTime());
         int entries = game.getLedger().getEntries().size();
-        assertEquals(receipt.toString(), game.skipDay("SKIP-ONE").toString());
+        assertTrue(receipt.similar(game.skipDay("SKIP-ONE")));
         assertEquals(entries, game.getLedger().getEntries().size());
         assertTrue(game.load());
-        assertEquals(receipt.toString(), game.skipDay("SKIP-ONE").toString());
+        assertTrue("All receipt values must survive reload regardless of JSON object key order", receipt.similar(game.skipDay("SKIP-ONE")));
         assertEquals(start.plusDays(1), game.getClock().getCurrentDate());
         assertEquals(1, game.getCareerManager().getSessionReports().size());
     }

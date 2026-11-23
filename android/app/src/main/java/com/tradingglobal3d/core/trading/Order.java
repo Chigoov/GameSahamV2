@@ -116,6 +116,7 @@ public final class Order {
     }
 
     public java.math.BigDecimal getEffectiveFeeRate(java.math.BigDecimal baseRate) {
+        if (feeDiscountPercent == 0) return baseRate;
         if (baseRate.compareTo(new java.math.BigDecimal("0.0025")) == 0) {
             java.math.BigDecimal brokerRate = new java.math.BigDecimal("0.0015");
             java.math.BigDecimal taxRate = new java.math.BigDecimal("0.0010");

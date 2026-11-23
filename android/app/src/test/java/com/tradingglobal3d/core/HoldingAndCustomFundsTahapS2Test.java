@@ -124,9 +124,9 @@ public class HoldingAndCustomFundsTahapS2Test {
     @Test
     public void diversifiedHoldingTransfersCapitalBetweenItsSubsidiariesWithoutExchangeTax() throws Exception {
         facade.foundCompany("H-FIN", "Holding Finansial", "JASA", Money.of(25_000_000, Currency.IDR));
-        facade.foundCompany("H-ENE", "Holding Energi", "MANUFAKTUR", Money.of(25_000_000, Currency.IDR));
+        facade.foundCompany("H-ENE", "Holding Energi", "ENERGY", Money.of(25_000_000, Currency.IDR));
         facade.foundCompany("H-CONS", "Holding Konsumer", "RITEL", Money.of(25_000_000, Currency.IDR));
-        facade.foundCompany("H-TECH", "Holding Teknologi", "JASA", Money.of(25_000_000, Currency.IDR));
+        facade.foundCompany("H-TECH", "Holding Teknologi", "TECHNOLOGY", Money.of(25_000_000, Currency.IDR));
 
         JSONArray sectors = new JSONArray()
                 .put(new JSONObject().put("sector", "FINANCIAL").put("companyId", "H-FIN"))

@@ -260,20 +260,25 @@ public class Apk11IndependentReviewFixesTest {
         Instrument inst = game.getCatalog().getById("IDX:BBCA");
         Money price = inst.getCurrentPrice();
 
-        // 1. Order MARKET dibuat saat pasar tutup (08:30 WIB)
-        Order buy = new Order("CLOSED-MARKET-01", "CLOSED-MARKET-01", player.getId(), inst.getId(), OrderSide.BUY, OrderType.MARKET, null, null, 100, game.getGameTimestamp(), Money.zero(Currency.IDR));
+        // Jalur waktu domain harus memproses antrean pembukaan, bukan hanya mengganti jam.
+        game.advanceRealMs(37500, true);
+
+        // Bersihkan order resting yang sudah ada agar BBCA bersih
+        for (Order o : new java.util.ArrayList<>(game.getMarketEngine().getRestingOrders())) {
+            if (o.getInstrumentId().equals("IDX:BBCA")) game.getMarketEngine().cancelOrder(o, game.getAccount(o.getAccountId()));
+        }
+
+        // 1. Order LIMIT antre di buku order di bawah harga pasar
+        Order buy = Order.createLimit("LIMIT-QUEUE-01", inst.getId(), player.getId(), OrderSide.BUY, price.subtract(Money.of(100, Currency.IDR)), 100, game.getGameTimestamp());
         MatchingEngine.OrderResult queued = game.submitOrder(buy);
         assertTrue(queued.isSuccess);
         assertEquals(OrderStatus.OPEN, buy.getStatus());
         assertTrue("Dana kas harus tertahan saat order dibuat", player.getReservedCash(Currency.IDR).isPositive());
 
-        // Jalur waktu domain harus memproses antrean pembukaan, bukan hanya mengganti jam.
-        game.advanceRealMs(37500, true);
-
-        // 3. NPC menjual 100 lembar pada harga pasar
-        Order sell = Order.createLimit("NPC-CLOSED-COUNTER-01", inst.getId(), npc.getId(), OrderSide.SELL, price, 100, game.getGameTimestamp());
+        // 3. NPC menjual 100 lembar pada harga antrean pemain
+        Order sell = Order.createLimit("NPC-CLOSED-COUNTER-01", inst.getId(), npc.getId(), OrderSide.SELL, buy.getLimitPrice(), 100, game.getGameTimestamp());
         MatchingEngine.OrderResult result = game.submitOrder(sell);
-        assertTrue(result.isSuccess);
+        assertTrue(result.message, result.isSuccess);
 
         // 4. Verifikasi status order pemain HARUS sinkron 100% dengan portofolio
         assertEquals("Status order pemain harus FILLED", OrderStatus.FILLED, buy.getStatus());
@@ -426,8 +431,8 @@ public class Apk11IndependentReviewFixesTest {
         Account account = new Account("ACC-USER-WNDW", "Investor", AccountType.PERSONAL, null);
         account.creditCash(Money.of(10_000_000L, Currency.IDR));
 
-        long tBefore = LocalDate.of(2026, 11, 1).atStartOfDay(java.time.ZoneId.of("Asia/Jakarta")).toInstant().toEpochMilli();
-        long tDuring = LocalDate.of(2026, 11, 3).atStartOfDay(java.time.ZoneId.of("Asia/Jakarta")).toInstant().toEpochMilli();
+        long tBefore = LocalDate.of(2026, 10, 29).atStartOfDay(java.time.ZoneId.of("Asia/Jakarta")).toInstant().toEpochMilli();
+        long tDuring = LocalDate.of(2026, 11, 1).atStartOfDay(java.time.ZoneId.of("Asia/Jakarta")).toInstant().toEpochMilli();
         long tAfter = LocalDate.of(2026, 11, 5).atStartOfDay(java.time.ZoneId.of("Asia/Jakarta")).toInstant().toEpochMilli();
 
         // 1. Pesan sebelum penawaran dibuka -> ditolak

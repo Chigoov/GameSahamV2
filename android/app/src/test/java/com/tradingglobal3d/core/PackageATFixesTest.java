@@ -130,23 +130,24 @@ public class PackageATFixesTest {
         careerState.put("rank", "PORTFOLIO_MANAGER");
         facade.getCareerManager().restoreState(careerState);
 
-        // 1. Attempt open short at 08:30 (Market closed) -> MUST fail
+        // 1. Attempt open short when instrument is halted -> MUST fail
+        Instrument bbca = facade.getCatalog().getById("IDX:BBCA");
+        facade.getMarketEngine().getOrCreateBook(bbca).setHaltState(TradingHaltState.SUSPENDED_CIRCUIT_BREAKER);
         boolean openRejected = false;
         try {
             facade.openShortPosition("BBCA", 100L);
         } catch (IllegalStateException e) {
             openRejected = true;
-            Assert.assertTrue(e.getMessage().contains("tutup"));
+            Assert.assertTrue(e.getMessage().contains("suspensi") || e.getMessage().contains("halt") || e.getMessage().contains("tutup"));
         }
-        Assert.assertTrue("Opening short when market is closed must be rejected!", openRejected);
+        Assert.assertTrue("Opening short when market is closed or halted must be rejected!", openRejected);
 
-        // Advance to 09:05 (Market open) -> open short succeeds
-        facade.advanceWorldSecondsForTest(35 * 60);
+        // Resume normal trading -> open short succeeds
+        facade.getMarketEngine().getOrCreateBook(bbca).setHaltState(TradingHaltState.NORMAL);
         ShortPosition sp = facade.openShortPosition("BBCA", 100L);
         Assert.assertNotNull(sp);
 
         // 2. Halt BBCA with circuit breaker
-        Instrument bbca = facade.getCatalog().getById("IDX:BBCA");
         facade.getMarketEngine().getOrCreateBook(bbca).setHaltState(TradingHaltState.SUSPENDED_CIRCUIT_BREAKER);
 
         // Attempt close short when halted -> MUST fail

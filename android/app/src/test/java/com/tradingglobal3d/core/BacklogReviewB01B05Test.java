@@ -18,6 +18,7 @@ import com.tradingglobal3d.core.npc.NpcStrategyType;
 import com.tradingglobal3d.core.research.NewsArticle;
 import com.tradingglobal3d.core.research.NewsPriceTarget;
 import com.tradingglobal3d.core.research.ResearchService;
+import com.tradingglobal3d.core.research.MarketEvent;
 import com.tradingglobal3d.core.storage.SaveManager;
 import com.tradingglobal3d.core.trading.OrderBook;
 import org.json.JSONObject;
@@ -200,6 +201,23 @@ public class BacklogReviewB01B05Test {
 
         // Generate origin
         long originTs = whaleOriginDate.toEpochDay() * 86400000L;
+        LocalDate followUpDate = whaleOriginDate.plusDays(7);
+        Assert.assertEquals(9, Math.floorMod(followUpDate.toEpochDay(), 14));
+        long followUpTs = followUpDate.toEpochDay() * 86400000L;
+
+        MarketEvent event = new MarketEvent(
+                "EVT-WHALE-01", "Akuisisi Jumbo Konglomerasi",
+                "Konsorsium investasi menyelesaikan transaksi akuisisi strategis",
+                "Semua", MarketEvent.EventImpact.VERY_POSITIVE, originTs, true
+        );
+        rs.addMarketEvent(event);
+        MarketEvent followUpEvent = new MarketEvent(
+                "EVT-WHALE-01-FOLLOWUP", "Kelanjutan Akuisisi Jumbo",
+                "Konsorsium menambah kepemilikan saham",
+                "Semua", MarketEvent.EventImpact.VERY_POSITIVE, followUpTs, true
+        );
+        rs.addMarketEvent(followUpEvent);
+
         rs.ensureDailyNewsSchedule(whaleOriginDate, catalog, originTs);
 
         NewsArticle origin = null;
@@ -212,9 +230,6 @@ public class BacklogReviewB01B05Test {
         Assert.assertNotNull(origin);
 
         // Advance 7 days to follow-up date (dayIn14 == 9)
-        LocalDate followUpDate = whaleOriginDate.plusDays(7);
-        Assert.assertEquals(9, Math.floorMod(followUpDate.toEpochDay(), 14));
-        long followUpTs = followUpDate.toEpochDay() * 86400000L;
         rs.ensureDailyNewsSchedule(followUpDate, catalog, followUpTs);
 
         NewsArticle followUp = null;

@@ -124,7 +124,7 @@ public class CanonicalWorldRegressionTest {
         assertEquals(cashAfterDisburse.subtract(Money.of(100_000, Currency.IDR)), cashAfterPay);
         assertTrue(game.load());
         // Idempotency: pembayaran ulang harus identik
-        assertEquals(receipt.toString(), new JSONObject(bridge.payLoan(request)).toString());
+        assertTrue("Every receipt field must survive retry; JSON object key order is not data", receipt.similar(new JSONObject(bridge.payLoan(request))));
         // Saldo tidak berubah setelah pembayaran idempoten
         assertEquals(cashAfterPay, game.getPersonalAccount().getTotalCash(Currency.IDR));
         int reputation = game.getCareerManager().getReputationScore();

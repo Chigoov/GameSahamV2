@@ -127,20 +127,18 @@ public class CareerLifecycleRecoveryCriticalSequenceTest {
                     actionsCount++;
                     break;
                 }
-                case 3: { // Tutup hari dan terima gaji jika sudah lewat 16:01 WIB
-                    LocalTime time = facade.getClock().getCurrentTime();
-                    if (time.isAfter(LocalTime.of(16, 0, 59))) {
-                        DailySessionReport rep = facade.closeDayAndAdvance();
-                        assertNotNull("Laporan penutupan harian harus terbentuk: " + ctx, rep);
-                        actionsCount++;
-                    } else { // Boundary: Tolak penutupan sebelum jam bursa selesai
-                        try {
-                            facade.closeDayAndAdvance();
-                            fail("Harus menolak penutupan sebelum jam 16:01: " + ctx);
-                        } catch (IllegalStateException expected) {
-                            actionsCount++;
-                        }
+                case 3: {
+                    long before = facade.getGameTimestamp();
+                    try {
+                        facade.closeDayAndAdvance();
+                        fail("Penutupan manual harus ditolak: " + ctx);
+                    } catch (IllegalStateException expected) {
+                        assertEquals(before, facade.getGameTimestamp());
                     }
+                    DailySessionReport rep = GameTestSupport.settleNextDay(facade);
+                    assertNotNull("Laporan midnight harus terbentuk: " + ctx, rep);
+                    assertEquals(LocalTime.MIDNIGHT, facade.getClock().getCurrentTime());
+                    actionsCount++;
                     break;
                 }
                 case 4: { // Selesaikan misi jika belum

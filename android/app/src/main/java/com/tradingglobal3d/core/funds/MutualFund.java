@@ -498,9 +498,13 @@ public final class MutualFund {
                 .put("backingModel", type == FundType.EQUITY_INDEX ? "CANONICAL_EQUITY_POSITIONS" :
                         type == FundType.MONEY_MARKET ? "CANONICAL_DEPOSIT_CONTRACT" : "CANONICAL_BOND_CONTRACT")
                 .put("backingContract", debtContractJson());
+        return obj.put("orders", getOrderReceipts(accountId)).put("navHistory", new JSONArray(historicalNavs));
+    }
+
+    public synchronized JSONArray getOrderReceipts(String accountId) throws JSONException {
         JSONArray mine = new JSONArray();
         for (PendingFundOrder order : orders.values()) if (order.accountId.equals(accountId)) mine.put(receipt(order));
-        return obj.put("orders", mine).put("navHistory", new JSONArray(historicalNavs));
+        return mine;
     }
     public synchronized JSONObject exportState() throws JSONException {
         JSONObject obj = new JSONObject().put("stateSchemaVersion", 4).put("canonicalPool", canonicalPool)

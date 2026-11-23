@@ -272,9 +272,9 @@ public final class ResearchService {
                 JSONObject effect = effects.getJSONObject(i);
                 String id = effect.getString("id");
                 if (!seen.add(id)) throw new IllegalArgumentException("Deadline berita duplikat");
-                boolean found = false;
-                for (NewsArticle article : newsList) if (id.equals(article.getId())) { article.restoreEffect(effect); found = true; }
-                if (!found) {
+                NewsArticle article = newsById.get(id);
+                if (article != null) article.restoreEffect(effect);
+                else {
                     long start = effect.getLong("startsRealAt");
                     int duration = effect.getInt("durationMinutes");
                     if (start < -1 || (duration != 60 && duration != 120)) throw new IllegalArgumentException("Deadline berita lama tidak valid");
@@ -664,6 +664,18 @@ public final class ResearchService {
         return netNewsTarget(ticker, pinActiveTargetReferences());
     }
 
+    public synchronized Map<String, NewsPriceTarget> getActiveNewsTargets(Collection<String> tickers) {
+        // ponytail: one operation-local projection; no cache to invalidate when clocks or target status change.
+        List<NewsPriceTarget> active = pinActiveTargetReferences();
+        Map<String, NewsPriceTarget> result = new HashMap<>();
+        for (String ticker : tickers) {
+            if (ticker == null || result.containsKey(ticker)) continue;
+            NewsPriceTarget target = netNewsTarget(ticker, active);
+            if (target != null) result.put(ticker, target);
+        }
+        return result;
+    }
+
     private NewsPriceTarget netNewsTarget(String ticker, List<NewsPriceTarget> active) {
         NewsPriceTarget first = null;
         BigDecimal total = BigDecimal.ZERO;
@@ -786,6 +798,7 @@ public final class ResearchService {
         // 2. Warta Eksklusif Whale: Hanya jika ada kejadian ekonomi riil berkategori VERY_POSITIVE tercatat, terbit, dan tepat waktu (R05)
         for (MarketEvent event : marketEvents) {
             if (event.getImpact() == MarketEvent.EventImpact.VERY_POSITIVE
+                    && !event.getEventId().endsWith("-FOLLOWUP")
                     && event.isPublished()
                     && event.getSessionTimestamp() <= (timestamp + 86400000L)
                     && event.getSessionTimestamp() >= (timestamp - 86400000L * 7)

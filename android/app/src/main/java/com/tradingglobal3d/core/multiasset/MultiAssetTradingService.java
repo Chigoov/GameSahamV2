@@ -194,15 +194,12 @@ public final class MultiAssetTradingService {
                     .subtract(bond.getParValue().getAmount().multiply(shock).multiply(duration));
             bond.updatePrice(new Money(value.max(BigDecimal.ONE), Currency.IDR));
         }
-        for (Account account : accounts.values()) {
-            for (BondInstrument bond : products.getAllBonds()) {
-                Position held = account.getPosition(positionId(bond.getId()));
-                if (held != null) held.updateMarketPrice(bond.getCurrentCleanPrice().getAmount());
-            }
-            for (CommodityInstrument gold : products.getAllCommodities()) {
-                Position held = account.getPosition(positionId(gold.getId()));
-                if (held != null) held.updateMarketPrice(gold.getSpotPricePerUnit().getAmount());
-            }
+        Map<String, BigDecimal> marks = new HashMap<>();
+        for (BondInstrument bond : products.getAllBonds()) marks.put(positionId(bond.getId()), bond.getCurrentCleanPrice().getAmount());
+        for (CommodityInstrument gold : products.getAllCommodities()) marks.put(positionId(gold.getId()), gold.getSpotPricePerUnit().getAmount());
+        for (Account account : accounts.values()) for (var entry : account.getPositions().entrySet()) {
+            BigDecimal price = marks.get(entry.getKey());
+            if (price != null) entry.getValue().updateMarketPrice(price);
         }
         valuationAt = now;
     }

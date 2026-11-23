@@ -44,10 +44,10 @@ public final class WireQaServer {
         if (initialCapital != null && !saveManager.getSaveFile().exists() && !saveManager.getBackupFile().exists()) {
             facade.initializeNewGame(GameMode.INTERNAL_MARKET, new java.math.BigDecimal(initialCapital));
             facade.save();
-        } else if (!facade.startOrResume()) {
+        } else if (!facade.startOrResume() && !facade.hasPendingBackupRecoveryOffer()) {
             throw new IllegalStateException("QA save needs recovery; refusing reset");
         }
-        facade.generateNpcLiquidity();
+        if (!facade.hasPendingBackupRecoveryOffer()) facade.generateNpcLiquidity();
         TradingWebBridge bridge = new TradingWebBridge(facade);
         Map<String, Method> methods = new LinkedHashMap<>();
         for (Method method : TradingWebBridge.class.getDeclaredMethods()) {
@@ -77,7 +77,15 @@ public final class WireQaServer {
                     JSONObject request = new JSONObject(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                     String action = request.getString("action");
                     synchronized (facade) {
-                        if ("offsetRealClock".equals(action)) {
+                        if ("advanceWorldSeconds".equals(action)) {
+                            long seconds = request.getLong("seconds");
+                            if (seconds < 0 || seconds > 31L * 86400) throw new IllegalArgumentException("QA interval out of range");
+                            facade.advanceWorldSecondsForTest(seconds);
+                            facade.save();
+                            response = new JSONObject().put("success", true).put("timestamp", facade.getGameTimestamp()).toString().getBytes(StandardCharsets.UTF_8);
+                        } else if ("reloadSave".equals(action)) {
+                            response = new JSONObject().put("success", facade.load()).toString().getBytes(StandardCharsets.UTF_8);
+                        } else if ("offsetRealClock".equals(action)) {
                             long elapsed = request.getLong("elapsedMs");
                             if (elapsed < 0 || elapsed > 2592000000L) throw new IllegalArgumentException("QA elapsed out of range");
                             clockOffset.addAndGet(elapsed);
@@ -166,6 +174,7 @@ public final class WireQaServer {
                     mime = filename.endsWith(".js") ? "text/javascript; charset=utf-8"
                             : filename.endsWith(".css") ? "text/css; charset=utf-8"
                             : filename.endsWith(".ttf") ? "font/ttf"
+                            : filename.endsWith(".m4a") ? "audio/mp4"
                             : filename.endsWith(".svg") ? "image/svg+xml"
                             : filename.endsWith(".png") ? "image/png"
                             : filename.endsWith(".jpg") || filename.endsWith(".jpeg") ? "image/jpeg"

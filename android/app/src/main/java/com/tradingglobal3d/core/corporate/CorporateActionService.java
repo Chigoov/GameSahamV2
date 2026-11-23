@@ -25,6 +25,7 @@ public final class CorporateActionService {
     private final Map<String, org.json.JSONObject> offers = new LinkedHashMap<>();
     private final Map<String, org.json.JSONObject> participations = new LinkedHashMap<>();
     private final Map<String, Map<String, Long>> recordedShareholdings = new LinkedHashMap<>();
+    private final Map<String, Set<String>> splitExecutions = new LinkedHashMap<>();
     private com.tradingglobal3d.core.market.InstrumentCatalog shareSupplyCatalog;
 
     public synchronized void bindShareSupplyCatalog(com.tradingglobal3d.core.market.InstrumentCatalog catalog) {
@@ -182,13 +183,13 @@ public final class CorporateActionService {
         ipoOfferings.clear();
         ipoSubscriptions.clear();
         agendas.clear();
-        offers.clear(); participations.clear(); recordedShareholdings.clear();
+        offers.clear(); participations.clear(); recordedShareholdings.clear(); splitExecutions.clear();
         initializeSampleActions();
     }
 
     public synchronized void reset(LocalDate gameBase) {
         watchedIpos.clear();
-        corporateActions.clear(); ipoOfferings.clear(); ipoSubscriptions.clear(); agendas.clear(); offers.clear(); participations.clear(); recordedShareholdings.clear();
+        corporateActions.clear(); ipoOfferings.clear(); ipoSubscriptions.clear(); agendas.clear(); offers.clear(); participations.clear(); recordedShareholdings.clear(); splitExecutions.clear();
         IpoOffering cloudIpo = new IpoOffering(
                 "IPO-CLOUD", "NCLD", "PT Nusantara Cloud Tech Tbk", Currency.IDR,
                 Money.of(500, Currency.IDR), 100, 20_000_000L,
@@ -523,6 +524,9 @@ public final class CorporateActionService {
         root.put("offers", new org.json.JSONArray(offers.values()));
         root.put("participations", new org.json.JSONArray(participations.values()));
         root.put("recordedShareholdings", new org.json.JSONObject(recordedShareholdings));
+        org.json.JSONObject splitReceipts = new org.json.JSONObject();
+        for (Map.Entry<String, Set<String>> entry : splitExecutions.entrySet()) splitReceipts.put(entry.getKey(), new org.json.JSONArray(entry.getValue()));
+        root.put("splitExecutions", splitReceipts);
 
         return root;
     }
@@ -533,7 +537,7 @@ public final class CorporateActionService {
         ipoOfferings.clear();
         ipoSubscriptions.clear();
         agendas.clear();
-        offers.clear(); participations.clear(); recordedShareholdings.clear();
+        offers.clear(); participations.clear(); recordedShareholdings.clear(); splitExecutions.clear();
 
         if (root.has("corporateActions")) {
             org.json.JSONArray arr = root.getJSONArray("corporateActions");
@@ -641,6 +645,36 @@ public final class CorporateActionService {
             java.util.Iterator<String> _vk = values.keys(); while (_vk.hasNext()) { String accountId = _vk.next(); long qty = values.getLong(accountId); if (qty < 0) throw new IllegalArgumentException("Recording shares negatif"); shares.put(accountId, qty); }
             recordedShareholdings.put(actionId, shares);
         } }
+        org.json.JSONObject splitReceipts = root.optJSONObject("splitExecutions");
+        if (splitReceipts != null) {
+            java.util.Iterator<String> keys = splitReceipts.keys();
+            while (keys.hasNext()) {
+                String actionId = keys.next();
+                CorporateAction action = corporateActions.stream().filter(a -> a.getId().equals(actionId)).findFirst().orElse(null);
+                if (action == null || !action.isExecuted() || (action.getType() != CorporateActionType.STOCK_SPLIT && action.getType() != CorporateActionType.REVERSE_SPLIT))
+                    throw new IllegalArgumentException("Bukti stock split tidak sesuai aksi tersimpan");
+                Set<String> beneficiaries = new LinkedHashSet<>();
+                org.json.JSONArray ids = splitReceipts.getJSONArray(actionId);
+                for (int i = 0; i < ids.length(); i++) {
+                    String id = ids.getString(i);
+                    if (id.trim().isEmpty() || !beneficiaries.add(id)) throw new IllegalArgumentException("Akun hasil stock split tidak sah");
+                }
+                splitExecutions.put(actionId, beneficiaries);
+            }
+        }
+    }
+
+    public synchronized boolean receivedSplit(String actionId, String accountId) {
+        return splitExecutions.getOrDefault(actionId, Collections.emptySet()).contains(accountId);
+    }
+
+    private static Set<String> splitBeneficiaries(Instrument instrument, Collection<Account> accounts) {
+        Set<String> ids = new LinkedHashSet<>();
+        for (Account account : accounts) {
+            Position position = account.getPosition(instrument.getId());
+            if (position != null && position.getAcquisitionFeeQuantity() > 0) ids.add(account.getId());
+        }
+        return ids;
     }
 
     /**
@@ -693,6 +727,7 @@ public final class CorporateActionService {
         BigDecimal ratio = action.getValueOrRatio(); // e.g. 5.0 untuk 1:5 split
         if (action.isExecuted() || action.isCancelled()) return;
         if (ratio.signum() <= 0) throw new IllegalArgumentException("Rasio split wajib positif");
+        Set<String> beneficiaries = splitBeneficiaries(instrument, accounts);
         instrument.validateShareSupplyEvent("SPLIT:" + action.getId(), ratio, 0, 0);
         for (Account account : accounts) {
             Position position = account.getPosition(instrument.getId());
@@ -723,6 +758,7 @@ public final class CorporateActionService {
         Money newInstPrice = new Money(instrument.getCurrentPrice().getAmount().divide(ratio, instrument.getCurrency().getDecimalPlaces(), RoundingMode.HALF_UP), instrument.getCurrency());
         instrument.updatePrice(newInstPrice, 0);
         action.markExecuted();
+        if (corporateActions.contains(action)) splitExecutions.put(action.getId(), beneficiaries);
     }
 
     public synchronized void executeStockSplit(CorporateAction action, Instrument instrument, Collection<Account> accounts,
@@ -730,6 +766,7 @@ public final class CorporateActionService {
         if (action.isExecuted() || action.isCancelled()) return;
         BigDecimal ratio = action.getValueOrRatio();
         if (ratio.signum() <= 0) throw new IllegalArgumentException("Rasio split wajib positif");
+        Set<String> beneficiaries = splitBeneficiaries(instrument, accounts);
         instrument.validateShareSupplyEvent("SPLIT:" + action.getId(), ratio, 0, 0);
         BigDecimal splitPrice = instrument.getCurrentPrice().getAmount().divide(ratio, 8, RoundingMode.HALF_UP);
         for (Account account : accounts) {
@@ -762,6 +799,7 @@ public final class CorporateActionService {
         instrument.adjustSplitReferencePrices(ratio);
         instrument.updatePrice(new Money(splitPrice, instrument.getCurrency()), 0);
         action.markExecuted();
+        if (corporateActions.contains(action)) splitExecutions.put(action.getId(), beneficiaries);
         if (shareSupplyCatalog != null) shareSupplyCatalog.recalculateAllIndices();
     }
 

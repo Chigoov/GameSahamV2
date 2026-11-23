@@ -14,6 +14,43 @@ import java.util.Set;
 import static org.junit.Assert.*;
 
 public class NpcLedgerCompactionTest {
+    @Test public void repeatedCompactionAndValidatedRestoreKeepTheSameRecentWindow() throws Exception {
+        var ledger = new EconomyLedger();
+        var npc = new Account("NPC", "NPC", AccountType.FIRM, null);
+        var ids = Set.of(npc.getId());
+        for (int i = 0; i < 40; i++) ledger.recordMutation("SELL-FILL-" + i, npc, LedgerEntryType.TRADE_SELL,
+                Money.of(i == 0 ? 500_000_000 : 10, Currency.IDR), true, i, "QA");
+        var full = ledger.getEntries();
+        assertEquals(full.size(), ledger.getRetainedEntryCount());
+        var suffix = ledger.getEntriesSince(20);
+        assertEquals(full.subList(20, full.size()), suffix);
+        suffix.clear();
+        assertEquals("Suffix reads must not expose mutable ledger storage", full, ledger.getEntries());
+        ledger.compactNpcTrades(ids);
+        assertEquals(ledger.getEntries().size(), ledger.getRetainedEntryCount());
+        assertTrue(ledger.getEntryCount() > ledger.getRetainedEntryCount());
+        assertTrue(ledger.getEntriesSince(full.size()).isEmpty());
+        var migrated = new EconomyLedger();
+        migrated.restoreAndCompactValidatedEntries(full, ids);
+        assertEquals(ledger.getEntries(), migrated.getEntries());
+        assertEquals(ledger.exportNpcSummary().toString(), migrated.exportNpcSummary().toString());
+        for (int i = 40; i < 60; i++) {
+            ledger.recordMutation("SELL-FILL-" + i, npc, LedgerEntryType.TRADE_SELL, Money.of(10, Currency.IDR), true, i, "QA");
+            ledger.compactNpcTrades(ids);
+            assertEquals(11, ledger.getEntriesForAccount(npc.getId()).size());
+            assertEquals(i + 1, ledger.getEntryCount());
+            assertTrue(ledger.reconcile(npc, Currency.IDR));
+        }
+        var retained = ledger.getEntries();
+        var summary = ledger.exportNpcSummary().toString();
+        ledger.compactNpcTrades(ids);
+        assertEquals(retained, ledger.getEntries());
+        assertEquals(summary, ledger.exportNpcSummary().toString());
+        ledger.clear();
+        ledger.compactNpcTrades(ids);
+        assertEquals(0, ledger.getEntryCount());
+    }
+
     @Test
     public void compactionKeepsVisibleRowsAndReceiptsAndReconcilesAfterRestore() throws Exception {
         var ledger = new EconomyLedger();

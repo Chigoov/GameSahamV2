@@ -46,7 +46,7 @@ def main():
         parser.error('label must be alphanumeric')
     out = TASK / 'logs' / ('verified-' + args.label)
     out.mkdir(parents=True, exist_ok=True)
-    classes = TASK / 'logs' / 'qa-classes'
+    classes = out / 'qa-classes'
     classes.mkdir(exist_ok=True)
     subprocess.run([sys.executable, str(ROOT / 'Work/prepare-host-json-reader.py'), str(classes)], check=True)
     jars = list((Path.home() / '.gradle/caches/modules-2/files-2.1/org.json/json/20240303').rglob('*.jar'))
@@ -54,7 +54,7 @@ def main():
         raise RuntimeError('Expected exactly one installed JSON jar')
     cp = os.pathsep.join(map(str, [classes, jars[0], SDK_JAR]))
     sources = list((ROOT / 'android/app/src/main/java/com/tradingglobal3d/core').rglob('*.java'))
-    sources += [ROOT / 'android/app/src/main/java/com/tradingglobal3d/mobile' / n for n in ('TradingWebBridge.java', 'MainActivity.java')]
+    sources += list((ROOT / 'android/app/src/main/java/com/tradingglobal3d/mobile').rglob('*.java'))
     sources += [ROOT / 'Work/WireQaServer.java']
     manifest = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
     app_js = ROOT / 'android/app/src/main/assets/www/app.js'

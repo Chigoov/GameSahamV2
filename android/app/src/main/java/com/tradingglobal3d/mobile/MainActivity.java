@@ -15,44 +15,67 @@ import android.webkit.WebResourceRequest;
 import android.widget.TextView;
 import android.widget.Toast;
 import com.tradingglobal3d.core.facade.TradingFacade;
-import com.tradingglobal3d.core.market.InstrumentCatalog;
-import com.tradingglobal3d.core.model.GameMode;
-import com.tradingglobal3d.core.storage.SaveManager;
-
-import java.io.InputStream;
-import java.io.ByteArrayOutputStream;
-import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends Activity {
     private WebView webView;
     private TradingFacade facade;
     private TradingWebBridge bridge;
+    private GameRuntime runtime;
+    private android.widget.FrameLayout content;
+    private android.widget.LinearLayout nativeCalendarLayer;
+    private NativeCalendarView nativeCalendar;
+    private boolean calendarComparison, calendarReading, resumed;
+    private String calendarSignature;
+    private final android.os.Handler calendarUi = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable calendarTick = new Runnable() { @Override public void run() {
+        NativeCalendarView target = nativeCalendar;
+        if (target == null || !resumed) return;
+        bridge.beginClockSync(true);
+        if (!calendarReading) {
+            calendarReading = true;
+            bridge.loadCalendarAgenda(json -> {
+                org.json.JSONObject data = null;
+                String failure = null, signature = null;
+                try {
+                    data = new org.json.JSONObject(json);
+                    if (!data.optBoolean("success")) throw new IllegalStateException(data.optString("message"));
+                    signature = data.getString("runId") + data.getString("today") + data.getJSONArray("events");
+                } catch (Exception error) { failure = error.getMessage(); }
+                org.json.JSONObject received = data;
+                String receivedSignature = signature, receivedFailure = failure;
+                runOnUiThread(() -> {
+                    if (nativeCalendar != target) return;
+                    calendarReading = false;
+                    if (!resumed) return;
+                    if (receivedFailure != null) { calendarSignature = null; target.showError(receivedFailure); }
+                    else if (!receivedSignature.equals(calendarSignature)) {
+                        calendarSignature = receivedSignature; target.setSnapshot(received);
+                    }
+                });
+            });
+        }
+        calendarUi.postDelayed(this, 1000);
+    }};
+    private final java.util.concurrent.atomic.AtomicBoolean notificationDestination = new java.util.concurrent.atomic.AtomicBoolean();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // 1. Inisialisasi AssetSource sebelum TradingFacade agar CollectionManager dapat memuat aset
-        com.tradingglobal3d.core.market.HistoricalDatasetLoader.setAssetSource(path -> getAssets().open(path));
-
-        // 2. Inisialisasi TradingFacade dengan penyimpanan internal Android
-        SaveManager saveManager = SaveManager.forDirectory(getFilesDir());
-        facade = new TradingFacade(saveManager);
-
         try {
-            // Muat katalog data universe dari aset lokal
-            String jsonUniverse;
-            try (InputStream is = getAssets().open("data/market_universe.json");
-                 ByteArrayOutputStream contents = new ByteArrayOutputStream()) {
-                byte[] buffer = new byte[8192];
-                int length;
-                while ((length = is.read(buffer)) != -1) contents.write(buffer, 0, length);
-                jsonUniverse = new String(contents.toByteArray(), StandardCharsets.UTF_8);
-            }
-            InstrumentCatalog catalog = InstrumentCatalog.fromJsonString(jsonUniverse);
-            facade.setCatalog(catalog);
-            facade.setDynamicDailyNewsEnabled(true);
+            android.content.pm.ApplicationInfo info = getPackageManager().getApplicationInfo(getPackageName(), android.content.pm.PackageManager.GET_META_DATA);
+            calendarComparison = info.metaData != null && info.metaData.getBoolean("calendar_native_comparison", false);
+            if ((info.flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 && "web".equals(getIntent().getStringExtra("qa_calendar_renderer")))
+                calendarComparison = false;
+        } catch (android.content.pm.PackageManager.NameNotFoundException impossible) { throw new IllegalStateException(impossible); }
+
+        GameRuntime.foreground = true;
+        notificationDestination.set(getIntent().getBooleanExtra("open_notification_inbox", false));
+        try {
+            runtime = GameRuntime.get(this);
+            facade = runtime.facade;
+            bridge = runtime.bridge;
+            bridge.attachActivity(this);
         } catch (Exception e) {
             TextView error = new TextView(this);
             error.setText("Data game gagal dimuat. Tutup lalu buka kembali aplikasi. Progres tersimpan tidak diubah.");
@@ -63,7 +86,6 @@ public class MainActivity extends Activity {
         }
 
         // Startup/load runs on the same clock worker as resume, never on the UI thread.
-        bridge = new TradingWebBridge(facade, this);
         bridge.beginClockSync(true);
         if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             Thread diagnostic = new Thread(() -> {
@@ -82,7 +104,6 @@ public class MainActivity extends Activity {
         }
 
         // 2. Setup WebView dengan orientasi portrait dan akselerasi hardware
-        setupNotificationChannel();
         getWindow().setFlags(
                 android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
@@ -93,7 +114,7 @@ public class MainActivity extends Activity {
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
         webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
-        android.widget.FrameLayout content = new android.widget.FrameLayout(this);
+        content = new android.widget.FrameLayout(this);
         content.setBackgroundColor(Color.parseColor("#070b14"));
         content.addView(webView, new android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
@@ -210,7 +231,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        // Rekonsiliasi transisi lifecycle ke background pada rasio tidak aktif 24x (1 jam nyata = 1 hari game)
+        resumed = false;
+        calendarUi.removeCallbacks(calendarTick);
+        GameRuntime.foreground = false;
         if (bridge != null) bridge.beginClockSync(false);
     }
 
@@ -223,8 +246,10 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        nativeCalendar = null;
+        calendarUi.removeCallbacks(calendarTick);
         if (bridge != null) {
-            bridge.destroy();
+            bridge.detachActivity(this);
         }
         if (webView != null) {
             webView.stopLoading();
@@ -249,7 +274,11 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
+        GameRuntime.foreground = true;
+        if (runtime != null) runtime.notifications.schedule();
         if (bridge != null) bridge.beginClockSync(true);
+        if (nativeCalendar != null) { calendarSignature = null; calendarUi.post(calendarTick); }
         showSaveFailure();
     }
 
@@ -266,41 +295,81 @@ public class MainActivity extends Activity {
         handleBack();
     }
 
-    private void setupNotificationChannel() {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            android.app.NotificationManager nm = getSystemService(android.app.NotificationManager.class);
-            if (nm != null) {
-                android.app.NotificationChannel channel = new android.app.NotificationChannel(
-                        "channel_ipo_alerts",
-                        "Pemberitahuan IPO & Pasar",
-                        android.app.NotificationManager.IMPORTANCE_DEFAULT
-                );
-                channel.setDescription("Notifikasi penawaran saham perdana (IPO) dan aksi korporasi");
-                nm.createNotificationChannel(channel);
-            }
+    GameNotifications notifications() { return runtime.notifications; }
+
+    void requestNotificationPermission() {
+        runOnUiThread(() -> {
+            if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, GameNotifications.PERMISSION_REQUEST);
+            else refreshNotificationSettings();
+        });
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == GameNotifications.PERMISSION_REQUEST) refreshNotificationSettings();
+    }
+
+    private void refreshNotificationSettings() {
+        if (runtime == null) return;
+        runtime.notifications.schedule();
+        bridge.refreshNotificationCheckpoint();
+        if (webView != null) webView.evaluateJavascript("window.refreshGameNotificationSettings?.()", null);
+    }
+
+    void openNotificationPermissionSettings() {
+        runOnUiThread(() -> startActivity(new android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName())));
+    }
+
+    @Override protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent.getBooleanExtra("open_notification_inbox", false)) {
+            if (nativeCalendar != null) closeNativeCalendar("BACK");
+            notificationDestination.set(true);
+            if (webView != null) webView.evaluateJavascript("window.openPendingNotificationDestination?.()", null);
         }
     }
 
-    public void triggerIpoNotification(String title, String message) {
-        try {
-            android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (nm != null) {
-                android.app.Notification.Builder builder;
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    builder = new android.app.Notification.Builder(this, "channel_ipo_alerts");
-                } else {
-                    builder = new android.app.Notification.Builder(this);
-                }
-                builder.setContentTitle(title)
-                        .setContentText(message)
-                        .setSmallIcon(android.R.drawable.ic_dialog_info)
-                        .setAutoCancel(true);
-                nm.notify((int) System.currentTimeMillis(), builder.build());
-            }
-        } catch (Exception ignored) {}
+    synchronized boolean consumeNotificationDestination() {
+        return notificationDestination.getAndSet(false);
+    }
+
+    boolean hasNativeCalendar() { return calendarComparison; }
+
+    void openNativeCalendar() {
+        runOnUiThread(() -> {
+            if (!calendarComparison || nativeCalendar != null || isFinishing()) return;
+            nativeCalendarLayer = new android.widget.LinearLayout(this);
+            nativeCalendarLayer.setOrientation(android.widget.LinearLayout.VERTICAL);
+            nativeCalendarLayer.setBackgroundColor(0xff0f1716);
+            android.widget.Button back = new android.widget.Button(this);
+            back.setText("‹  Kalender"); back.setAllCaps(false);
+            back.setContentDescription("Kembali ke Pusat Keuangan");
+            back.setOnClickListener(view -> closeNativeCalendar("BACK"));
+            nativeCalendarLayer.addView(back);
+            nativeCalendar = new NativeCalendarView(this, this::closeNativeCalendar, () -> calendarSignature = null);
+            nativeCalendarLayer.addView(nativeCalendar, new android.widget.LinearLayout.LayoutParams(-1, 0, 1));
+            content.addView(nativeCalendarLayer, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            webView.setVisibility(android.view.View.INVISIBLE);
+            calendarReading = false; calendarSignature = null;
+            calendarUi.removeCallbacks(calendarTick); calendarUi.post(calendarTick);
+        });
+    }
+
+    private void closeNativeCalendar(String destination) {
+        if (nativeCalendar == null) return;
+        calendarUi.removeCallbacks(calendarTick);
+        nativeCalendar = null;
+        content.removeView(nativeCalendarLayer); nativeCalendarLayer = null;
+        webView.setVisibility(android.view.View.VISIBLE);
+        webView.evaluateJavascript("window.finishNativeCalendar?.(" + org.json.JSONObject.quote(destination) + ")", null);
     }
 
     private void handleBack() {
+        if (nativeCalendar != null) { closeNativeCalendar("BACK"); return; }
         if (webView == null) { finish(); return; }
         webView.evaluateJavascript("Boolean(window.closeActiveLayer && window.closeActiveLayer())", handled -> {
             if ("true".equals(handled)) return;

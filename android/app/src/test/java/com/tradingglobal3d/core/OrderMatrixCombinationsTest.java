@@ -81,7 +81,9 @@ public class OrderMatrixCombinationsTest {
                 .put("missionXpAwards", new JSONObject().put("QA-MISSION-XP", 2500));
         g.getProgressManager().restoreState(state);
         assertTrue("Level harus >= 7", g.getProgressManager().getCurrentLevel() >= 7);
-        g.getPersonalAccount().creditCash(Money.of(10000, Currency.USD));
+        g.getLedger().recordMutation("QA-MATRIX-PERSONAL-USD", g.getPersonalAccount(),
+                com.tradingglobal3d.core.economy.LedgerEntryType.INITIAL_CAPITAL,
+                Money.of(10000, Currency.USD), true, g.getGameTimestamp(), "Modal USD sintetis untuk matriks order");
 
         for (String type : types) {
             JSONObject req = new JSONObject()
@@ -265,7 +267,9 @@ public class OrderMatrixCombinationsTest {
         // 5. Matriks Lengkap Akun Klien pada Bursa US (US:AAPL) setelah unlock level
         JSONObject levelState = new JSONObject().put("xp", 3000).put("missionXpAwards", new JSONObject().put("QA-XP", 3000));
         g.getProgressManager().restoreState(levelState);
-        clientAccount.creditCash(Money.of(50000, Currency.USD));
+        g.getLedger().recordMutation("QA-MATRIX-CLIENT-USD", clientAccount,
+                com.tradingglobal3d.core.economy.LedgerEntryType.INITIAL_CAPITAL,
+                Money.of(50000, Currency.USD), true, g.getGameTimestamp(), "Modal USD klien sintetis untuk matriks order");
         Money personalUsdBefore = g.getPersonalAccount().getTotalCash(Currency.USD);
 
         for (String type : allTypes) {

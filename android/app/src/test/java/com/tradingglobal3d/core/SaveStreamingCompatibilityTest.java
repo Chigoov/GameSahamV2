@@ -18,6 +18,61 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class SaveStreamingCompatibilityTest {
+    @Test public void streamedLedgerRetainsCanonicalBytesEscapingAndFullTimestamp() throws Exception {
+        var ledger = new EconomyLedger();
+        var player = new Account("player", "QA", AccountType.PERSONAL, null);
+        var entry = ledger.recordMutation("QA-\"request\"", player, LedgerEntryType.DEPOSIT,
+                new Money(new java.math.BigDecimal("10.50"), Currency.USD), true, Long.MAX_VALUE,
+                "Baris\n\"kutip\" \\ tab\t 🧾");
+        var state = SaveState.capture(GameMode.INTERNAL_MARKET,
+                new GameClock(LocalDate.of(2026, 10, 19), LocalTime.NOON), List.of(player), ledger);
+        String json = state.toJsonString();
+        String expected = "[{\"accountId\":\"player\",\"amount\":\"10.50\",\"balanceAfter\":\"10.50\",\"currency\":\"USD\",\"description\":"
+                + JSONObject.quote(entry.getDescription()) + ",\"id\":" + JSONObject.quote(entry.getId())
+                + ",\"isCredit\":true,\"requestId\":" + JSONObject.quote(entry.getRequestId())
+                + ",\"timestamp\":9223372036854775807,\"type\":\"DEPOSIT\"}]";
+        assertEquals(expected, json.substring(json.lastIndexOf(",\"ledger\":") + 10, json.length() - 1));
+        assertEquals(json, SaveState.fromJsonString(json).toJsonString());
+    }
+
+    @Test public void numericSerializationIsStableAcrossJsonNumberTypes() throws Exception {
+        var state = SaveState.capture(GameMode.INTERNAL_MARKET,
+                new GameClock(LocalDate.of(2026, 10, 19), LocalTime.NOON),
+                List.of(new Account("player", "QA", AccountType.PERSONAL, null)), new EconomyLedger());
+        state.setRuntimeState(new JSONObject().put("small", -6.84756681E-4).put("whole", 1.0)
+                .put("large", 1.0E20).put("negativeZero", -0.0));
+        String first = state.toJsonString();
+        assertEquals(first, SaveState.fromJsonString(first).toJsonString());
+        var manager = SaveManager.forDirectory(Files.createTempDirectory("qr-number-roundtrip-").toFile());
+        manager.save(state);
+        assertEquals(first, manager.load().getState().toJsonString());
+    }
+
+    @Test public void objectKeyOrderDoesNotChangeSaveBytes() throws Exception {
+        var state = SaveState.capture(GameMode.INTERNAL_MARKET,
+                new GameClock(LocalDate.of(2026, 10, 19), LocalTime.NOON),
+                List.of(new Account("player", "QA", AccountType.PERSONAL, null)), new EconomyLedger());
+        state.setRuntimeState(new JSONObject().put("Aa", 1).put("BB", 2));
+        String first = state.toJsonString();
+        state.setRuntimeState(new JSONObject().put("BB", 2).put("Aa", 1));
+        assertEquals(first, state.toJsonString());
+    }
+
+    @Test public void validationDoesNotRewriteSavedIndexValues() throws Exception {
+        var manager = SaveManager.forDirectory(Files.createTempDirectory("qr-index-validation-").toFile());
+        var catalog = com.tradingglobal3d.core.market.InstrumentCatalog.fromJsonString(
+                Files.readString(java.nio.file.Path.of("src/main/assets/data/market_universe.json")));
+        var facade = new com.tradingglobal3d.core.facade.TradingFacade(manager);
+        facade.setCatalog(catalog);
+        facade.initializeNewGame(GameMode.INTERNAL_MARKET, new java.math.BigDecimal("50000000"));
+        catalog.getById("IDX:BBCA").updatePrice(Money.of(11000, Currency.IDR), 1000);
+        facade.save();
+        String bytes = Files.readString(manager.getSaveFile().toPath());
+        var original = new JSONObject(bytes).getJSONObject("runtimeState").getJSONObject("catalog").getJSONArray("indices");
+        var validated = manager.readValidatedState(bytes).getRuntimeState().getJSONObject("catalog").getJSONArray("indices");
+        assertEquals("Validation must preserve the candidate bytes used by migration readback", original.toString(), validated.toString());
+    }
+
     @Test public void oldFileMigratesInMemoryAndKeepsCareerBoundaryAndPrimaryBytes() throws Exception {
         var directory = Files.createTempDirectory("su-stream-legacy-");
         var manager = SaveManager.forDirectory(directory.toFile());

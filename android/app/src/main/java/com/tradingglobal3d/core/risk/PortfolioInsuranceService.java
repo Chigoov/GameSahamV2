@@ -1,6 +1,5 @@
 package com.tradingglobal3d.core.risk;
 
-import com.tradingglobal3d.core.clock.GameClock;
 import com.tradingglobal3d.core.economy.EconomyLedger;
 import com.tradingglobal3d.core.economy.LedgerEntryType;
 import com.tradingglobal3d.core.model.Account;
@@ -26,16 +25,22 @@ public final class PortfolioInsuranceService {
         private final int expirySession;
         private final double coveragePercentage; // default 80%
         private final Money premiumPaid;
+        private final long purchasedTimestamp;
         private boolean isClaimed;
+        private Money claimedAmount;
+        private long claimedTimestamp;
 
         public Policy(String policyId, int purchasedSession, int expirySession,
-                      double coveragePercentage, Money premiumPaid) {
+                      double coveragePercentage, Money premiumPaid, long purchasedTimestamp) {
             this.policyId = Objects.requireNonNull(policyId);
             this.purchasedSession = purchasedSession;
             this.expirySession = expirySession;
             this.coveragePercentage = coveragePercentage;
             this.premiumPaid = Objects.requireNonNull(premiumPaid);
+            this.purchasedTimestamp = purchasedTimestamp;
             this.isClaimed = false;
+            this.claimedAmount = null;
+            this.claimedTimestamp = 0;
         }
 
         public String getPolicyId() { return policyId; }
@@ -44,6 +49,8 @@ public final class PortfolioInsuranceService {
         public double getCoveragePercentage() { return coveragePercentage; }
         public Money getPremiumPaid() { return premiumPaid; }
         public boolean isClaimed() { return isClaimed; }
+        public Money getClaimedAmount() { return claimedAmount; }
+        public long getClaimedTimestamp() { return claimedTimestamp; }
 
         public boolean isValidAtSession(int currentSession) {
             return !isClaimed && currentSession >= purchasedSession && currentSession <= expirySession;
@@ -53,6 +60,12 @@ public final class PortfolioInsuranceService {
             this.isClaimed = true;
         }
 
+        public void markClaimed(Money reimbursement, long timestamp) {
+            this.isClaimed = true;
+            this.claimedAmount = reimbursement;
+            this.claimedTimestamp = timestamp;
+        }
+
         public JSONObject toJsonObject(int currentSession) throws JSONException {
             JSONObject obj = new JSONObject();
             obj.put("policyId", policyId);
@@ -60,25 +73,42 @@ public final class PortfolioInsuranceService {
             obj.put("expirySession", expirySession);
             obj.put("coveragePercentage", String.format(java.util.Locale.ROOT, "%.0f%%", coveragePercentage));
             obj.put("premiumPaid", premiumPaid.format());
+            obj.put("purchasedTimestamp", purchasedTimestamp);
             obj.put("isClaimed", isClaimed);
+            obj.put("claimedAmount", claimedAmount != null ? claimedAmount.format() : JSONObject.NULL);
+            obj.put("claimedAmountRaw", claimedAmount != null ? claimedAmount.getAmount().toPlainString() : JSONObject.NULL);
+            obj.put("claimedTimestamp", claimedTimestamp);
             obj.put("isValid", isValidAtSession(currentSession));
             obj.put("remainingSessions", Math.max(0, expirySession - currentSession));
             return obj;
         }
 
         private JSONObject exportState() throws JSONException {
-            return new JSONObject().put("policyId", policyId).put("purchasedSession", purchasedSession)
+            JSONObject obj = new JSONObject().put("policyId", policyId).put("purchasedSession", purchasedSession)
                     .put("expirySession", expirySession).put("coveragePercentage", coveragePercentage)
                     .put("premiumAmount", premiumPaid.getAmount().toPlainString())
-                    .put("premiumCurrency", premiumPaid.getCurrency().name()).put("isClaimed", isClaimed);
+                    .put("premiumCurrency", premiumPaid.getCurrency().name()).put("isClaimed", isClaimed)
+                    .put("purchasedTimestamp", purchasedTimestamp);
+            if (claimedAmount != null) {
+                obj.put("claimedAmount", claimedAmount.getAmount().toPlainString());
+            }
+            if (claimedTimestamp > 0) {
+                obj.put("claimedTimestamp", claimedTimestamp);
+            }
+            return obj;
         }
 
         private static Policy fromState(JSONObject obj) throws JSONException {
             Policy policy = new Policy(obj.getString("policyId"), obj.getInt("purchasedSession"),
                     obj.getInt("expirySession"), obj.getDouble("coveragePercentage"),
-                    new Money(new BigDecimal(obj.getString("premiumAmount")), Currency.valueOf(obj.getString("premiumCurrency"))));
+                    new Money(new BigDecimal(obj.getString("premiumAmount")), Currency.valueOf(obj.getString("premiumCurrency"))),
+                    obj.optLong("purchasedTimestamp", 0));
             policy.isClaimed = obj.optBoolean("isClaimed", false);
-            if (policy.purchasedSession < 0 || policy.expirySession < policy.purchasedSession
+            if (obj.has("claimedAmount") && !obj.isNull("claimedAmount")) {
+                policy.claimedAmount = new Money(new BigDecimal(obj.getString("claimedAmount")), Currency.IDR);
+            }
+            policy.claimedTimestamp = obj.optLong("claimedTimestamp", 0);
+            if (policy.purchasedTimestamp < 0 || policy.purchasedSession < 0 || policy.expirySession < policy.purchasedSession
                     || policy.coveragePercentage <= 0 || policy.coveragePercentage > 100 || policy.premiumPaid.isNegative())
                 throw new IllegalArgumentException("State polis asuransi tidak valid");
             return policy;
@@ -99,12 +129,7 @@ public final class PortfolioInsuranceService {
                                               EconomyLedger ledger, long now, int currentSession) {
         Objects.requireNonNull(account);
         Objects.requireNonNull(portfolioValue);
-        com.tradingglobal3d.core.clock.GameClock sessionClock = new com.tradingglobal3d.core.clock.GameClock(
-                java.time.Instant.ofEpochMilli(now).atOffset(java.time.ZoneOffset.ofHours(7)).toLocalDate(),
-                java.time.Instant.ofEpochMilli(now).atOffset(java.time.ZoneOffset.ofHours(7)).toLocalTime());
-        if (sessionClock.isAnyMarketOpen()) {
-            throw new IllegalStateException("Polis asuransi hanya dapat dibeli sebelum sesi pasar dibuka");
-        }
+        if (now < 0) throw new IllegalArgumentException("Waktu pembelian polis tidak valid");
         if (activePolicy != null && activePolicy.isValidAtSession(currentSession)) {
             throw new IllegalStateException("Masih ada polis asuransi aktif yang belum kedaluwarsa");
         }
@@ -133,13 +158,13 @@ public final class PortfolioInsuranceService {
                 "Pembelian Polis Asuransi Portofolio (Hedging Lindung Nilai " + duration + " Sesi)"
         );
 
-        this.activePolicy = new Policy(polId, currentSession, currentSession + duration, 80.0, premium);
+        this.activePolicy = new Policy(polId, currentSession, currentSession + duration, 80.0, premium, now);
         return activePolicy;
     }
 
     public synchronized Money evaluateMarketCrashClaim(Account account, double marketDropPercent, Money lossAmount,
                                                        EconomyLedger ledger, long now, int currentSession) {
-        if (activePolicy == null || !activePolicy.isValidAtSession(currentSession)) {
+        if (activePolicy == null || !activePolicy.isValidAtSession(currentSession) || now <= activePolicy.purchasedTimestamp) {
             return Money.zero(Currency.IDR);
         }
 
@@ -158,7 +183,7 @@ public final class PortfolioInsuranceService {
                     "Klaim Asuransi Portofolio (Penggantian 80% Kerugian Crash " + String.format(java.util.Locale.ROOT, "%.2f%%", marketDropPercent) + ")"
             );
 
-            activePolicy.markClaimed();
+            activePolicy.markClaimed(reimbursement, now);
             return reimbursement;
         }
 

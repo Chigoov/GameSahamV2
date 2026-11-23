@@ -27,6 +27,26 @@ import static org.junit.Assert.*;
  * Pengujian verifikasi R14: 24 Produk Reksa Dana & Factsheet lengkap.
  */
 public class MutualFunds24ConsistencyTest {
+    @Test public void legacyThreeFundCatalogRetainsPendingOrdersWhenExpanded() throws Exception {
+        facade.subscribeMutualFund("QA-LEGACY-FUND", "FUND-MM-01", Money.of(1000000, Currency.IDR));
+        var manager = facade.getMutualFundManager();
+        org.json.JSONArray old = new org.json.JSONArray();
+        var original = manager.exportState();
+        for (int i=0;i<original.length();i++) {
+            var fund = original.getJSONObject(i);
+            if (java.util.Set.of("FUND-MM-01","FUND-FI-01","FUND-EQ-01").contains(fund.getString("id"))) old.put(fund);
+        }
+        var pending = manager.getFund("FUND-MM-01").exportState();
+        manager.restoreState(old);
+        assertEquals(24, manager.getAllFunds().size());
+        assertTrue(pending.similar(manager.getFund("FUND-MM-01").exportState()));
+        assertEquals(0, manager.getFund("FUND-SE-01").getTotalUnits().signum());
+        org.json.JSONArray incomplete = new org.json.JSONArray();
+        for (int i=0;i<original.length()-1;i++) incomplete.put(original.getJSONObject(i));
+        assertThrows(IllegalArgumentException.class, () -> manager.restoreState(incomplete));
+        assertThrows(IllegalArgumentException.class, () -> manager.restoreState(new org.json.JSONArray().put(old.getJSONObject(0)).put(old.getJSONObject(0)).put(old.getJSONObject(2))));
+        assertTrue(pending.similar(manager.getFund("FUND-MM-01").exportState()));
+    }
     private File testDir;
     private TradingFacade facade;
 

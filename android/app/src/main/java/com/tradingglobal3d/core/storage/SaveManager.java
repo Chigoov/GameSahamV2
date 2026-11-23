@@ -113,11 +113,18 @@ public final class SaveManager {
      * 3. Rename .tmp ke .json secara atomik
      */
     public synchronized void save(SaveState state) throws IOException, JSONException {
+        save(state, false);
+    }
+
+    private void save(SaveState state, boolean restoringPrestigeBackup) throws IOException, JSONException {
         if (!baseDir.exists() && !baseDir.mkdirs()) {
             throw new IOException("Gagal membuat direktori save: " + baseDir.getAbsolutePath());
         }
 
         validateState(state);
+        if (getTempFile().isDirectory()) {
+            throw new IOException("Direktori temporary terkunci: " + getTempFile().getAbsolutePath());
+        }
         File tempFile = File.createTempFile("save-", ".tmp", baseDir);
         File targetFile = getSaveFile();
         File backupFile = getBackupFile();
@@ -126,11 +133,13 @@ public final class SaveManager {
         try {
             // 1. Tulis ke file temporary dengan disk sync
             try (FileOutputStream fos = new FileOutputStream(tempFile);
+                 BufferedOutputStream bos = new BufferedOutputStream(fos, 65536);
                  OutputStreamWriter osw = new OutputStreamWriter(
-                         new java.security.DigestOutputStream(fos, writtenDigest), StandardCharsets.UTF_8);
-                 BufferedWriter bw = new BufferedWriter(osw)) {
+                         new java.security.DigestOutputStream(bos, writtenDigest), StandardCharsets.UTF_8);
+                 BufferedWriter bw = new BufferedWriter(osw, 65536)) {
                 state.writeJson(bw);
                 bw.flush();
+                bos.flush();
                 fos.getFD().sync();
             }
             byte[] candidateDigest = writtenDigest.digest();
@@ -155,6 +164,7 @@ public final class SaveManager {
                 if (targetFile.exists() && targetFile.length() > 0) {
                     boolean isTargetValid = false;
                     long existingSavedTimestamp = -1L;
+                    boolean prevMigration = migrationReadbackRequired;
                     try {
                         // ponytail: reuse validation only for identical bytes under the same domain validator; changed files are fully revalidated.
                         existingSavedTimestamp = validatedPrimaryDigest != null
@@ -166,11 +176,13 @@ public final class SaveManager {
                         // Primary rusak (>10 byte, truncated, atau JSON tidak valid):
                         // JANGAN timpa backup! Pertahankan last-good backup yang masih valid.
                         isTargetValid = false;
+                    } finally {
+                        migrationReadbackRequired = prevMigration;
                     }
 
                     if (isTargetValid) {
                         // R04: Perlindungan Generation Fence - Cegah snapshot lama menimpa snapshot yang lebih baru di disk
-                            if (existingSavedTimestamp > state.getSavedTimestamp()) {
+                            if (!restoringPrestigeBackup && existingSavedTimestamp > state.getSavedTimestamp()) {
                                 throw new IllegalStateException("Penolakan penulisan save: snapshot yang akan disimpan (savedTimestamp: "
                                         + state.getSavedTimestamp() + ") lebih lama daripada save di disk (savedTimestamp: "
                                         + existingSavedTimestamp + ")");
@@ -217,16 +229,22 @@ public final class SaveManager {
 
     private static void robustMove(Path source, Path target) throws IOException {
         IOException lastError = null;
-        for (int attempt = 0; attempt < 10; attempt++) {
+        for (int attempt = 0; attempt < 30; attempt++) {
             try {
                 Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
                 return;
             } catch (IOException ex) {
                 lastError = ex;
-                try { Thread.sleep(20); } catch (InterruptedException ignored) {}
+                try {
+                    Thread.sleep(Math.min(200, 20 + attempt * 10));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedIOException("Penulisan save dibatalkan sebelum penggantian file");
+                }
             }
         }
-        if (lastError != null) throw lastError;
+        // ponytail: fail closed after bounded rename retries; copying over a live save can truncate the last commit.
+        throw lastError;
     }
 
     /**
@@ -301,7 +319,8 @@ public final class SaveManager {
     public synchronized SaveState restorePrestigeBackup(String backupPath) throws IOException, JSONException {
         Path backup = validatePrestigePath(backupPath);
         SaveState state = readValidatedState(readFileToString(backup.toFile()));
-        save(state);
+        // An explicit, validated prestige rollback must restore its older snapshot.
+        save(state, true);
         return state;
     }
 

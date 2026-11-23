@@ -1,0 +1,625 @@
+{
+  "collection": "Simple Icons",
+  "commit": "b45ca1f11d9d013a7c462944d90a049bc613ad4f",
+  "collectionLicense": "https://github.com/simple-icons/simple-icons/blob/b45ca1f11d9d013a7c462944d90a049bc613ad4f/LICENSE.md",
+  "icons": [
+    {
+      "instrumentId": "US:ABT",
+      "title": "Abbott",
+      "file": "US-ABT.svg",
+      "color": "#008FC7",
+      "assetUrl": "https://raw.githubusercontent.com/simple-icons/simple-icons/b45ca1f11d9d013a7c462944d90a049bc613ad4f/icons/abbott.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Logo_Abbott_Laboratories.svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:Logo_Abbott_Laboratories.svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "ea6c9debb47817832cbafbd8da36a525a2bc2661c354f9e67655bbe071000aaa"
+    },
+    {
+      "instrumentId": "US:AXP",
+      "title": "American Express",
+      "file": "US-AXP.svg",
+      "color": "#2E77BC",
+      "assetUrl": "https://raw.githubusercontent.com/simple-icons/simple-icons/b45ca1f11d9d013a7c462944d90a049bc613ad4f/icons/americanexpress.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:American_Express_logo_(2018).svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:American_Express_logo_(2018).svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "ff353acb8288d8466d45f757dd02106fbf464362a663160edd3f8d3f2347e0f4"
+    },
+    {
+      "instrumentId": "US:CAT",
+      "title": "Caterpillar",
+      "file": "US-CAT.svg",
+      "color": "#FFCD11",
+      "assetUrl": "https://raw.githubusercontent.com/simple-icons/simple-icons/b45ca1f11d9d013a7c462944d90a049bc613ad4f/icons/caterpillar.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Caterpillar_logo.svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:Caterpillar_logo.svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "0da685b81098ec589358f29d66527a8785d17cb59a31a2f2b3b3f1916f80b616"
+    },
+    {
+      "instrumentId": "US:KO",
+      "title": "Coca-Cola",
+      "file": "US-KO.svg",
+      "color": "#D00013",
+      "assetUrl": "https://raw.githubusercontent.com/simple-icons/simple-icons/b45ca1f11d9d013a7c462944d90a049bc613ad4f/icons/cocacola.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Coca-Cola_logo.svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:Coca-Cola_logo.svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "3c73054978b99314e6c4cb3aa9ffeebe4becf0f66739a3c2771878756cf402ac"
+    },
+    {
+      "instrumentId": "IDX:BBCA",
+      "title": "Bank Central Asia.svg",
+      "file": "IDX-BBCA.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/5c/Bank_Central_Asia.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Bank_Central_Asia.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "9a04b2510c389bf684b1b20d1d18a161cd12b127e87332f32df64099fa8f63b0"
+    },
+    {
+      "instrumentId": "IDX:BMRI",
+      "title": "Bank Mandiri logo 2016.svg",
+      "file": "IDX-BMRI.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/a/ad/Bank_Mandiri_logo_2016.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Bank_Mandiri_logo_2016.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "83af03fc3771a02113160d6e874140e11ffa6f826b8112d808a371fe41a26796"
+    },
+    {
+      "instrumentId": "IDX:ICBP",
+      "title": "Indofood CBP.svg",
+      "file": "IDX-ICBP.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/0/04/Indofood_CBP.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Indofood_CBP.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "0d3684c75320a82cbcc4bf6d95d48ca1e6a5897589c2da0f5cd65ca74873df44"
+    },
+    {
+      "instrumentId": "IDX:GOTO",
+      "title": "GoTo Logo.svg",
+      "file": "IDX-GOTO.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/e/e2/GoTo_Logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:GoTo_Logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "d06a999cf5307e8559d42f98e954860be10d89fc684d267e29ef3b04ebea8eba"
+    },
+    {
+      "instrumentId": "US:AAPL",
+      "title": "Apple logo black.svg",
+      "file": "US-AAPL.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/f/fa/Apple_logo_black.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Apple_logo_black.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "9d00ea77a3240f291356c36261c5f45d7fa456f29c97a2f060caf0ed4b9c3231"
+    },
+    {
+      "instrumentId": "US:GOOGL",
+      "title": "Google 2015 logo.svg",
+      "file": "US-GOOGL.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Google_2015_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Google_2015_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "a33a47a20c0ec6b0c13af43ae681bf73023e4a35f792cb055700e94d467f236d"
+    },
+    {
+      "instrumentId": "US:META",
+      "title": "Meta Platforms Inc. logo.svg",
+      "file": "US-META.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/7/7b/Meta_Platforms_Inc._logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Meta_Platforms_Inc._logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "b536f39ac80d6b93477ce158e9e0f963504a407da8c35caf5ded3ac072b49176"
+    },
+    {
+      "instrumentId": "US:MSFT",
+      "title": "Microsoft logo (2012).svg",
+      "file": "US-MSFT.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/9/96/Microsoft_logo_%282012%29.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Microsoft_logo_(2012).svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "34ec1619e4a62515d67c5240fe5762ef5a1838fe67d2fb1fb0b001099cebf1db"
+    },
+    {
+      "instrumentId": "US:NFLX",
+      "title": "Netflix 2015 logo.svg",
+      "file": "US-NFLX.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/0/08/Netflix_2015_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Netflix_2015_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "0c12d5374247e16fced565a207d010bf39f1eb55ee0394581ced67b2e6fa7b92"
+    },
+    {
+      "instrumentId": "US:NVDA",
+      "title": "Nvidia logo.svg",
+      "file": "US-NVDA.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/2/21/Nvidia_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Nvidia_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "6dce22178611da6f25f8a518f63cb6030e42ef429e875ddfc9e6918a2cad6152"
+    },
+    {
+      "instrumentId": "US:TSLA",
+      "title": "Tesla Motors.svg",
+      "file": "US-TSLA.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/b/bd/Tesla_Motors.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Tesla_Motors.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "63dffdd057fb53b00a6380476cff9bc424664b6eb3bbc82ef89f839f10717f6c"
+    },
+    {
+      "instrumentId": "US:AMD",
+      "title": "AMD Logo.svg",
+      "file": "US-AMD.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/7/7c/AMD_Logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:AMD_Logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "00e845a95a362db8478969e4969b73f5cd105690011986c78ce78ca4c76c992d"
+    },
+    {
+      "instrumentId": "IDX:BBNI",
+      "title": "Bank Negara Indonesia logo (2004).svg",
+      "file": "IDX-BBNI.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/f/f0/Bank_Negara_Indonesia_logo_%282004%29.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Bank_Negara_Indonesia_logo_(2004).svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "be01bba3f18303a72b7f75cea511e437868fbdcbc31220f9af9ae13617e89c91"
+    },
+    {
+      "instrumentId": "IDX:BRIS",
+      "title": "Bank Syariah Indonesia.svg",
+      "file": "IDX-BRIS.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/a/a0/Bank_Syariah_Indonesia.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Bank_Syariah_Indonesia.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "79877a66a70a23de0d9459639ffc4396023a3e4c145a2032fe26307912cb341b"
+    },
+    {
+      "instrumentId": "US:CSCO",
+      "title": "Cisco logo blue 2016.svg",
+      "file": "US-CSCO.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/0/08/Cisco_logo_blue_2016.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Cisco_logo_blue_2016.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "5b4035237c926ae0f67b70853f708edaa9616aabeb57610538986a9e351a2581"
+    },
+    {
+      "instrumentId": "US:IBM",
+      "title": "IBM logo.svg",
+      "file": "US-IBM.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/51/IBM_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:IBM_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "e8cf75280cbf46bf015f59859182ecec0c83c1b3d3d03323e151c6e91d4c339c"
+    },
+    {
+      "instrumentId": "IDX:INDF",
+      "title": "Indofood 2020.svg",
+      "file": "IDX-INDF.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/8/87/Indofood_2020.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Indofood_2020.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "05499e2485d9050dd56bf6c6faccb8d5416cc529529781cd955877784e5e7acf"
+    },
+    {
+      "instrumentId": "US:INTC",
+      "title": "Intel logo (2020, dark blue).svg",
+      "file": "US-INTC.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/6/6a/Intel_logo_%282020%2C_dark_blue%29.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Intel_logo_(2020%2C_dark_blue).svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "94d652103d689f0989d6f974e113c1c22a702abe79bead036141e16dd259f2a0"
+    },
+    {
+      "instrumentId": "IDX:KLBF",
+      "title": "Kalbe Farma.svg",
+      "file": "IDX-KLBF.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/6/67/Kalbe_Farma.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Kalbe_Farma.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "1035995fac494bddbc498f61b4f702f1c4520386c60fd974a354848d7c667fc5"
+    },
+    {
+      "instrumentId": "US:MA",
+      "title": "Mastercard 2019 logo.svg",
+      "file": "US-MA.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/a/a4/Mastercard_2019_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Mastercard_2019_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "4dfa227e514fd47fc63d7c25a5f9f1f6d6cae53aad951aa8aa8598b217838c17"
+    },
+    {
+      "instrumentId": "US:WMT",
+      "title": "Walmart logo (2025).svg",
+      "file": "US-WMT.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/5b/Walmart_logo_%282025%29.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Walmart_logo_(2025).svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "57f56cdb75c305f26d6308ec04538ae3289c11a06374356e8b8d2b5bfb3ca0a1"
+    },
+    {
+      "instrumentId": "US:ABBV",
+      "title": "AbbVie logo.svg",
+      "file": "US-ABBV.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/c/cc/AbbVie_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:AbbVie_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "2fba8f9ddbd1022cbd727941a3d24d19a48510929d015c6bd0fe3c7b53c4d6e3"
+    },
+    {
+      "instrumentId": "US:BAC",
+      "title": "Bank of America logo.svg",
+      "file": "US-BAC.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/2/20/Bank_of_America_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Bank_of_America_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "0d5fc086ee937d11bda5fb3985df459ff69ef5b4848c9c474174a5f63096236c"
+    },
+    {
+      "instrumentId": "US:BRK.B",
+      "title": "Berkshire Hathaway.svg",
+      "file": "US-BRK.B.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/2/23/Berkshire_Hathaway.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Berkshire_Hathaway.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "ac32a673815d43146ec0d9acb8f57020fc59877af054c99e85b22c9ca2e70ef1"
+    },
+    {
+      "instrumentId": "US:BLK",
+      "title": "BlackRock wordmark.svg",
+      "file": "US-BLK.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/8/85/BlackRock_wordmark.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:BlackRock_wordmark.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "9bd982f011bf6444c39076e77b7d7d28b4db52f83f866e757befb71c7a90d643"
+    },
+    {
+      "instrumentId": "US:SCHW",
+      "title": "Charles Schwab Corporation logo.svg",
+      "file": "US-SCHW.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/4/4b/Charles_Schwab_Corporation_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Charles_Schwab_Corporation_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "3a02e0bacb9ed9243562a47a0c65d329e3f0167cc29a360601848ba82c29845b"
+    },
+    {
+      "instrumentId": "US:CVX",
+      "title": "Chevron Logo.svg",
+      "file": "US-CVX.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/8/86/Chevron_Logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Chevron_Logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "9493eafb2e48bf909a88c744006d8c37e4973d1bad8abcde2db306f92d7adffc"
+    },
+    {
+      "instrumentId": "US:COST",
+      "title": "Costco Wholesale logo 2010-10-26.svg",
+      "file": "US-COST.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/59/Costco_Wholesale_logo_2010-10-26.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Costco_Wholesale_logo_2010-10-26.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "9c769076aaad8c2cf16a888dee9326df7e67c4cf350fab0574209366e1fb61ac"
+    },
+    {
+      "instrumentId": "US:LLY",
+      "title": "Eli Lilly and Company.svg",
+      "file": "US-LLY.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2b/Eli_Lilly_and_Company.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Eli_Lilly_and_Company.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "0cfc34726a793965a11f7e2807c68d8863525d3441ac551ea9ce6a492f9b1d6b"
+    },
+    {
+      "instrumentId": "US:GE",
+      "title": "GE Aerospace logo.svg",
+      "file": "US-GE.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2e/GE_Aerospace_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:GE_Aerospace_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "1aa247a0aae4fddc26cf6767a427b9ff9535ee8a82f9702dcd45c9b05b4e3a11"
+    },
+    {
+      "instrumentId": "US:GS",
+      "title": "Goldman Sachs.svg",
+      "file": "US-GS.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/6/61/Goldman_Sachs.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Goldman_Sachs.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "09d8ef8b3276ffc3d101b0efa09b9ee7e83a603b73cc5aa6e8e532a0a4225a35"
+    },
+    {
+      "instrumentId": "US:HON",
+      "title": "Honeywell logo.svg",
+      "file": "US-HON.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2a/Honeywell_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Honeywell_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "26b9a232cc638da7761824ccc3d0a34443c02f54d936fbebbf06974e7d7af701"
+    },
+    {
+      "instrumentId": "US:MS",
+      "title": "Morgan Stanley Logo 1.svg",
+      "file": "US-MS.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/3/34/Morgan_Stanley_Logo_1.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Morgan_Stanley_Logo_1.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "2ef24f1a1a7d622167dbf00ecec2f35fea74e670868e7ccddd6013559678f6ad"
+    },
+    {
+      "instrumentId": "US:ORCL",
+      "title": "Oracle logo.svg",
+      "file": "US-ORCL.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/50/Oracle_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Oracle_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "305d310fda8165fb38e24273c643f2c61107e2440e12abc3c209bd49c2deff15"
+    },
+    {
+      "instrumentId": "US:PEP",
+      "title": "Pepsi 2023.svg",
+      "file": "US-PEP.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/6/68/Pepsi_2023.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Pepsi_2023.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "9431dae56a362881149c18f5d9a36eed8e6875a77342057362f0b2a70ea440ff"
+    },
+    {
+      "instrumentId": "US:PG",
+      "title": "Procter & Gamble logo.svg",
+      "file": "US-PG.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/8/85/Procter_%26_Gamble_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Procter_&_Gamble_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "80cfe6d9ad348d61fc3bf262fd6bab453ed3dc10e965f88aa4a7136de577fc4f"
+    },
+    {
+      "instrumentId": "US:DIS",
+      "title": "The Walt Disney Company Logo.svg",
+      "file": "US-DIS.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/4/44/The_Walt_Disney_Company_Logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:The_Walt_Disney_Company_Logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "85f10379577de4722f2a5854e99e5dcd50e013f5d773d81d38eac2f6692a7341"
+    },
+    {
+      "instrumentId": "US:UNH",
+      "title": "UnitedHealth Group logo.svg",
+      "file": "US-UNH.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/f/f3/UnitedHealth_Group_logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:UnitedHealth_Group_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "fbf20211231c5b6d74eb35308638540542cf0d7cca671b5f231da50744b87c2d"
+    },
+    {
+      "instrumentId": "US:UPS",
+      "title": "United Parcel Service logo 2014.svg",
+      "file": "US-UPS.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/6/6b/United_Parcel_Service_logo_2014.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:United_Parcel_Service_logo_2014.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "3b07d40f0cadfc766b26b0bb282cf37ad7af87c132883e5dae5777d9cb9baa65"
+    },
+    {
+      "instrumentId": "US:AMZN",
+      "title": "Amazon 2024.svg",
+      "file": "US-AMZN.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/0/06/Amazon_2024.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Amazon_2024.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "7026ea1e93b80e5aa3d88d9a8bfc9279f75ef4e263ad50da7e7d7a5cb2b735aa"
+    },
+    {
+      "instrumentId": "US:NKE",
+      "title": "Logo NIKE.svg",
+      "file": "US-NKE.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/a/a6/Logo_NIKE.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Logo_NIKE.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "54bb728904e14583753fcde786a9901b53ca9c8401ac207fb516841f9863c55a"
+    },
+    {
+      "instrumentId": "US:MCD",
+      "title": "McDonald's Golden Arches.svg",
+      "file": "US-MCD.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/3/36/McDonald%27s_Golden_Arches.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:McDonald's_Golden_Arches.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "f7f34c46de7ce20ec8427bdf3a14d8df2c8703aa807e877497ee96f5eac1fe1d"
+    },
+    {
+      "instrumentId": "US:MRK",
+      "title": "Merck Logo.svg",
+      "file": "US-MRK.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/9/94/Merck_Logo.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Merck_Logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "553b3ffc8be1d610bbb04ef500dbd9e5cbddcb546967e8ef47a8812d233bcc99"
+    },
+    {
+      "instrumentId": "IDX:BBTN",
+      "title": "BTN 2024.svg",
+      "file": "IDX-BBTN.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/c/ca/BTN_2024.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:BTN_2024.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "b098aca1ada3b663d99e5304bf8bea68b840322aba119e32978f215f5f1f9a58"
+    },
+    {
+      "instrumentId": "IDX:TLKM",
+      "title": "TelkomGroup 2013.svg",
+      "file": "IDX-TLKM.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/52/TelkomGroup_2013.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:TelkomGroup_2013.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "9397c73576675f3ec7188061c5e9a4c6ec4812ace261c0e2839fc827b5ec14f4"
+    },
+    {
+      "instrumentId": "US:V",
+      "title": "Visa Inc. logo (2021–present).svg",
+      "file": "US-V.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/5c/Visa_Inc._logo_%282021%E2%80%93present%29.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Visa_Inc._logo_(2021–present).svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "a9800215097d4cfa792c723af023dbcbec92cd656e0f95df62af21c78f48b060"
+    },
+    {
+      "instrumentId": "IDX:BBRI",
+      "title": "BRI 2025.svg",
+      "file": "IDX-BBRI.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/59/BRI_2025.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:BRI_2025.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "b20252ff6fae9c193b4988d1f24e7ebc79a07e11f5c21a65b32ed715a9bba94e"
+    },
+    {
+      "instrumentId": "IDX:EXCL",
+      "title": "XLSmart.svg",
+      "file": "IDX-EXCL.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/6/62/XLSmart.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:XLSmart.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "896d93d30707e9cdf71d4a0f2f79ae7a13ef7c0d649bb15006cf2b6b7ab9ab58"
+    },
+    {
+      "instrumentId": "IDX:JPFA",
+      "title": "Japfa logo.svg",
+      "file": "IDX-JPFA.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/1/12/Japfa_logo.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Japfa_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "8dae4400d2965d2d024d82686e2f3ddb33cdf19d3febc9d7323ebd6d8be2b08d"
+    },
+    {
+      "instrumentId": "US:HD",
+      "title": "The Home Depot logo.svg",
+      "file": "US-HD.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/f/f6/The_Home_Depot_logo.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:The_Home_Depot_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "72dc07b8739d9c1dc287a5b53cd1e8beb7fe78c11919942d88e9927dc07d77e9"
+    },
+    {
+      "instrumentId": "IDX:UNVR",
+      "title": "Unilever text logo.svg",
+      "file": "IDX-UNVR.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/8/87/Unilever_text_logo.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Unilever_text_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "26febbc240b1161f9a5e85750cd92d69546c49a811eeb763b2fd5781b3193a4d"
+    },
+    {
+      "instrumentId": "IDX:PGAS",
+      "title": "Logo Pertamina Gas Negara.svg",
+      "file": "IDX-PGAS.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/d/d2/Logo_Pertamina_Gas_Negara.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Logo_Pertamina_Gas_Negara.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "f9f4c30348c51c7c9435c5874f3eda293fad7441a0c41260fa194457b88d2816"
+    },
+    {
+      "instrumentId": "IDX:BBHI",
+      "title": "Allo Bank logo.svg",
+      "file": "IDX-BBHI.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/8/87/Allo_Bank_logo.svg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=original",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Allo_Bank_logo.svg",
+      "copyrightStatus": "Public domain as labeled in Commons image metadata; respective trademarks retained",
+      "sha256": "08d88b75221544b50fad123ed339b5e992aab680d0effb547cb29b3891042d6f"
+    },
+    {
+      "instrumentId": "US:WFC",
+      "title": "Wells Fargo Logo (2020)",
+      "file": "US-WFC.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/e/e2/Wells_Fargo_Logo_%282020%29.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Wells_Fargo_Logo_%282020%29.svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:Wells_Fargo_Logo_%282020%29.svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "d0bb253e04de6972500ebb3ac645db4dda03e35a779a447e29225ef614bae74a"
+    },
+    {
+      "instrumentId": "US:NEE",
+      "title": "NextEra Energy logo (1)",
+      "file": "US-NEE.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/e/e0/NextEra_Energy_logo_%281%29.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:NextEra_Energy_logo_%281%29.svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:NextEra_Energy_logo_%281%29.svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "3dc3c556b3398ec7906a2428c254f229ae31bbd1dbabf8f803e929494870d886"
+    },
+    {
+      "instrumentId": "US:XOM",
+      "title": "ExxonMobil Logo",
+      "file": "US-XOM.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/0/09/ExxonMobil_Logo.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:ExxonMobil_Logo.svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:ExxonMobil_Logo.svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "2a8539f40419e54add6ce1413cc9749e038dc12c3c403e140dd583ce41ec8e31"
+    },
+    {
+      "instrumentId": "US:PFE",
+      "title": "Pfizer (2021)",
+      "file": "US-PFE.svg",
+      "color": "#FFFFFF",
+      "assetUrl": "https://upload.wikimedia.org/wikipedia/commons/5/57/Pfizer_%282021%29.svg",
+      "upstream": "https://commons.wikimedia.org/wiki/File:Pfizer_%282021%29.svg",
+      "copyrightStatusSource": "https://commons.wikimedia.org/wiki/File:Pfizer_%282021%29.svg",
+      "copyrightStatus": "PD-textlogo as labeled on Commons; trademark rights retained by the respective company",
+      "sha256": "e5c3aa87b5abdbf760fe2bf55e9989bc73276af225a78ad933bbd569db17cf64"
+    }
+  ]
+}

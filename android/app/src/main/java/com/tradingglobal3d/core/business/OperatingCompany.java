@@ -245,7 +245,7 @@ public final class OperatingCompany {
                 .put("benefitTier", benefitTier.name()).put("effectiveRule", "NEXT_DAILY_SETTLEMENT"));
     }
 
-    public JSONObject toJsonObject() throws JSONException {
+    public JSONObject toOverviewJson() throws JSONException {
         JSONObject obj = new JSONObject();
         obj.put("id", id);
         obj.put("name", name);
@@ -268,7 +268,11 @@ public final class OperatingCompany {
         obj.put("dailyRevenue", calculateDailyRevenue().getAmount().toPlainString());
         obj.put("dailyPayroll", calculateDailyPayroll().getAmount().toPlainString());
         obj.put("dailyNetProfit", calculateDailyNetProfit().getAmount().toPlainString());
+        return obj;
+    }
 
+    public JSONObject toJsonObject() throws JSONException {
+        JSONObject obj = toOverviewJson();
         JSONArray empArr = new JSONArray();
         for (Employee e : employees.values()) {
             empArr.put(e.toJsonObject());
@@ -277,16 +281,33 @@ public final class OperatingCompany {
         obj.put("staffVersion", staffVersion);
         obj.put("staffReceipts", new JSONObject(staffReceipts));
         obj.put("policyHistory", new JSONArray(policyHistory.toString()));
+        obj.put("operationalReports", getOperationsReportsJson());
+        return obj;
+    }
+
+    public JSONArray getOperationsReportsJson() throws JSONException {
         JSONArray reports = new JSONArray();
         for (Map.Entry<Long, Money[]> entry : operationalReports.entrySet()) {
-            Money[] values = entry.getValue();
-            reports.put(new JSONObject().put("day", entry.getKey()).put("revenue", values[0].getAmount().toPlainString())
-                    .put("operatingCost", values[1].getAmount().toPlainString()).put("payrollPaid", values[2].getAmount().toPlainString())
-                    .put("payrollArrears", values[3].getAmount().toPlainString()).put("currency", "IDR")
-                    .put("netCashflow", values[0].subtract(values[1]).subtract(values[2]).getAmount().toPlainString()));
+            reports.put(operationsReportJson(entry.getKey(), entry.getValue()));
         }
-        obj.put("operationalReports", reports);
-        return obj;
+        return reports;
+    }
+
+    public JSONObject getLatestOperationsReportJson() throws JSONException {
+        Money[] values = operationalReports.get(lastOperationsDay);
+        return values == null ? null : operationsReportJson(lastOperationsDay, values);
+    }
+
+    public Money getOperationsCashflow(long day) {
+        Money[] values = operationalReports.get(day);
+        return values == null ? null : values[0].subtract(values[1]).subtract(values[2]);
+    }
+
+    private static JSONObject operationsReportJson(long day, Money[] values) throws JSONException {
+        return new JSONObject().put("day", day).put("revenue", values[0].getAmount().toPlainString())
+                .put("operatingCost", values[1].getAmount().toPlainString()).put("payrollPaid", values[2].getAmount().toPlainString())
+                .put("payrollArrears", values[3].getAmount().toPlainString()).put("currency", "IDR")
+                .put("netCashflow", values[0].subtract(values[1]).subtract(values[2]).getAmount().toPlainString());
     }
 
     public static OperatingCompany fromJsonObject(JSONObject obj) throws JSONException {

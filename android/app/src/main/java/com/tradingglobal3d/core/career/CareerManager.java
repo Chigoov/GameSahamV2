@@ -32,7 +32,7 @@ public final class CareerManager {
 
     public void beginDay(Account account, BigDecimal rate, EconomyLedger ledger) {
         startOfDayNetWorth = account.getTotalPortfolioValue(Currency.IDR, rate);
-        startOfDayLedgerIndex = ledger.getEntries().size();
+        startOfDayLedgerIndex = ledger.getRetainedEntryCount();
     }
 
     public CareerManager() {
@@ -281,9 +281,7 @@ public final class CareerManager {
         Money externalFlows = Money.zero(Currency.IDR);
         Money fees = Money.zero(Currency.IDR);
         int buyEntries = 0;
-        java.util.List<com.tradingglobal3d.core.economy.LedgerEntry> entries = ledger.getEntries();
-        for (int i = Math.min(startOfDayLedgerIndex, entries.size()); i < entries.size(); i++) {
-            com.tradingglobal3d.core.economy.LedgerEntry entry = entries.get(i);
+        for (com.tradingglobal3d.core.economy.LedgerEntry entry : ledger.getEntriesSince(startOfDayLedgerIndex)) {
             if (!entry.getAccountId().equals(personalAccount.getId())) continue;
             Money value = entry.getCurrency() == Currency.IDR ? entry.getAmount()
                     : new Money(entry.getAmount().getAmount().multiply(fxRate), Currency.IDR);

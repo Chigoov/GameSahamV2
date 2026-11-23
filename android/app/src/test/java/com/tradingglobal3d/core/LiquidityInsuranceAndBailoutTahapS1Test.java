@@ -125,11 +125,17 @@ public class LiquidityInsuranceAndBailoutTahapS1Test {
 
         TimeDeposit deposit = facade.getTimeDepositManager().openDeposit(facade.getPersonalAccount(), "DEP-TENOR-10",
                 Money.of(10_000_000, Currency.IDR), 0L, facade.getLedger());
-        Money expectedInterest = Money.of(10_000_000, Currency.IDR).multiply(0.045 * 1.10 * 10.0 / 365.0);
+        TimeDepositManager.DepositProduct configured = facade.getTimeDepositManager().getProducts().stream()
+                .filter(p -> p.id.equals("DEP-TENOR-10")).findFirst().get();
+        double contractedRate = configured.annualInterestRate;
+        assertEquals(contractedRate, deposit.getAnnualInterestRate(), 0.00000001);
+        Money expectedInterest = Money.of(10_000_000, Currency.IDR).multiply(contractedRate * 1.10 * 10.0 / 365.0);
         assertEquals(expectedInterest, deposit.calculateAccruedInterest(10L * 86_400_000L));
+        facade.getTimeDepositManager().updateMacroRates(1.0);
+        assertEquals("Macro changes cannot rewrite an existing deposit contract", contractedRate, deposit.getAnnualInterestRate(), 0.00000001);
 
         TimeDeposit baseRateDeposit = new TimeDeposit("BASE", "BASE", "Base rate",
-                Money.of(10_000_000, Currency.IDR), 0.045, 0, 0L);
+                Money.of(10_000_000, Currency.IDR), contractedRate, 0, 0L);
         Money baseInterest = baseRateDeposit.calculateAccruedInterest(10L * 86_400_000L);
         assertTrue("Bonus 10% harus menaikkan bunga efektif dibanding tarif dasar",
                 deposit.calculateAccruedInterest(10L * 86_400_000L).getAmount()
@@ -183,27 +189,39 @@ public class LiquidityInsuranceAndBailoutTahapS1Test {
                 facade.getLedger(), facade.getClock().getGameTimestamp(), facade.getPlayerProfileManager().getRunDaysPlayed());
         Money loss = Money.of(1_000_000, Currency.IDR);
         Money atFive = service.evaluateMarketCrashClaim(personal, 5.0, loss, facade.getLedger(),
-                facade.getClock().getGameTimestamp(), facade.getPlayerProfileManager().getRunDaysPlayed());
+                facade.getClock().getGameTimestamp() + 1, facade.getPlayerProfileManager().getRunDaysPlayed());
         assertEquals(Money.zero(Currency.IDR), atFive);
         assertFalse(service.getActivePolicy().isClaimed());
         Money aboveFive = service.evaluateMarketCrashClaim(personal, 5.01, loss, facade.getLedger(),
-                facade.getClock().getGameTimestamp(), facade.getPlayerProfileManager().getRunDaysPlayed());
+                facade.getClock().getGameTimestamp() + 1, facade.getPlayerProfileManager().getRunDaysPlayed());
         assertEquals(Money.of(800_000, Currency.IDR), aboveFive);
         assertTrue(service.getActivePolicy().isClaimed());
     }
 
     @Test
-    public void portfolioInsurancePurchaseMustBeBeforeAnyMarketOpens() throws Exception {
+    public void insuranceCanBePurchasedWhileOpenAndOnlyCoversLaterEventsAfterReload() throws Exception {
         GameClock marketOpen = new GameClock(java.time.LocalDate.of(2026, 10, 19), java.time.LocalTime.of(9, 15));
         assertTrue(marketOpen.isTradingOpenFor(MarketExchange.IDX));
         Money portfolioValue = Money.of(10_000_000, Currency.IDR);
-        try {
-            facade.getPortfolioInsuranceService().purchasePolicy(facade.getPersonalAccount(), portfolioValue, 5,
-                    facade.getLedger(), marketOpen.getGameTimestamp(), facade.getPlayerProfileManager().getRunDaysPlayed());
-            fail("Polis harus ditolak setelah sesi bursa dibuka");
-        } catch (IllegalStateException expected) {
-            assertTrue(expected.getMessage().contains("sebelum"));
+        long purchased = marketOpen.getGameTimestamp();
+        int session = facade.getPlayerProfileManager().getRunDaysPlayed();
+        PortfolioInsuranceService service = facade.getPortfolioInsuranceService();
+        service.purchasePolicy(facade.getPersonalAccount(), portfolioValue, 5, facade.getLedger(), purchased, session);
+        assertEquals(purchased, service.toJsonObject(session).getJSONObject("policy").getLong("purchasedTimestamp"));
+        PortfolioInsuranceService loaded = new PortfolioInsuranceService();
+        loaded.restoreState(service.exportState());
+        Money cash = facade.getPersonalAccount().getAvailableCash(Currency.IDR);
+        for (long eventAt : new long[]{purchased - 1, purchased}) {
+            assertEquals(Money.zero(Currency.IDR), loaded.evaluateMarketCrashClaim(facade.getPersonalAccount(), 15,
+                    Money.of(1_000_000, Currency.IDR), facade.getLedger(), eventAt, session));
+            assertFalse(loaded.getActivePolicy().isClaimed());
+            assertEquals(cash, facade.getPersonalAccount().getAvailableCash(Currency.IDR));
         }
+        assertEquals(Money.of(800_000, Currency.IDR), loaded.evaluateMarketCrashClaim(facade.getPersonalAccount(), 15,
+                Money.of(1_000_000, Currency.IDR), facade.getLedger(), purchased + 1, session));
+        assertEquals(Money.zero(Currency.IDR), loaded.evaluateMarketCrashClaim(facade.getPersonalAccount(), 15,
+                Money.of(1_000_000, Currency.IDR), facade.getLedger(), purchased + 2, session));
+        assertEquals(cash.add(Money.of(800_000, Currency.IDR)), facade.getPersonalAccount().getAvailableCash(Currency.IDR));
     }
 
     @Test
@@ -215,6 +233,7 @@ public class LiquidityInsuranceAndBailoutTahapS1Test {
                 bbca.getCurrentPrice().getAmount(), bbca.getCurrentPrice().getAmount()));
         facade.getPortfolioInsuranceService().purchasePolicy(personal, Money.of(10_000_000, Currency.IDR),
                 5, facade.getLedger(), facade.getClock().getGameTimestamp(), facade.getPlayerProfileManager().getRunDaysPlayed());
+        facade.getClock().advanceGameSeconds(1);
         JSONObject result = facade.triggerMarketShockEvent("BLACK_SWAN_SHOCK");
         assertEquals(15.0, result.getDouble("dropRatePercent"), 0.001);
         assertTrue("Klaim harus tercatat otomatis setelah kejutan pasar", result.getBoolean("insuranceClaimSettled"));

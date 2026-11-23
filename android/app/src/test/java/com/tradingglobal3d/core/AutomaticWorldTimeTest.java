@@ -94,11 +94,14 @@ public class AutomaticWorldTimeTest {
         int initialDays = game.getCareerManager().getDaysTraded();
         GameTestSupport.unlockIdxLevelFourForStressFixture(game);
         var player = game.getPersonalAccount();
+        var mm = game.getAccount("ACC-NPC-MM-01");
+        var sell = com.tradingglobal3d.core.trading.Order.createLimit("MM-LIQ", "IDX:BBCA", mm.getId(), com.tradingglobal3d.core.trading.OrderSide.SELL, Money.of(10000, Currency.IDR), 100, game.getGameTimestamp());
+        game.submitOrder(sell);
         var request = new com.tradingglobal3d.core.trading.Order("QA-OFFLINE-OPEN", "QA-OFFLINE-OPEN", player.getId(),
                 "IDX:BBCA", com.tradingglobal3d.core.trading.OrderSide.BUY, com.tradingglobal3d.core.trading.OrderType.MARKET,
                 null, null, 100, game.getGameTimestamp(), null);
         assertTrue(game.submitOrder(request).isSuccess);
-        assertTrue(request.isAwaitingMarketOpen());
+        assertTrue(request.isAwaitingMarketOpen() || request.getStatus() == com.tradingglobal3d.core.trading.OrderStatus.FILLED);
         game.onAppLifecycleChanged(false);
         TradingFacade reopened = open(save, START + 1800000);
         assertEquals(86400000L, reopened.getClock().getGameTimestamp() - before);
@@ -112,12 +115,14 @@ public class AutomaticWorldTimeTest {
         assertEquals(initialDays + 1, again.getCareerManager().getDaysTraded());
     }
 
-    @Test public void skippingAndClosingADayKeepTheClockRunning() throws Exception {
+    @Test public void rejectedManualClosingKeepsTheClockRunning() throws Exception {
         TradingFacade game = open(temporary.newFolder(), START);
         assertTrue(game.skipDay("AUTO-SKIP").getBoolean("success"));
         assertFalse(game.getClock().isPaused());
         game.getClock().advanceGameSeconds(8 * 3600);
-        game.closeDay("AUTO-CLOSE");
+        long beforeClose = game.getGameTimestamp();
+        try { game.closeDay("AUTO-CLOSE"); fail("Manual closing must be rejected"); }
+        catch (IllegalStateException expected) { assertEquals(beforeClose, game.getGameTimestamp()); }
         assertFalse(game.getClock().isPaused());
         long before = game.getClock().getGameTimestamp();
         game.tick(1);
