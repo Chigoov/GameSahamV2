@@ -2396,10 +2396,10 @@ public final class TradingWebBridge {
     @JavascriptInterface
     public String getLedger(String accountId) {
         try {
-            requirePlayerAccount(accountId);
+            Account account = requirePlayerAccount(accountId);
             JSONArray result = new JSONArray();
             for (com.tradingglobal3d.core.economy.LedgerEntry entry : facade.getLedger().getEntriesForAccount(accountId)) {
-                result.put(new JSONObject().put("accountId", entry.getAccountId()).put("id", entry.getId())
+                result.put(new JSONObject().put("accountId", entry.getAccountId()).put("accountName", account.getName()).put("id", entry.getId())
                         .put("requestId", entry.getRequestId()).put("timestamp", entry.getTimestamp())
                         .put("type", entry.getType().name()).put("amount", entry.getAmount().format())
                         .put("currency", entry.getAmount().getCurrency().name())

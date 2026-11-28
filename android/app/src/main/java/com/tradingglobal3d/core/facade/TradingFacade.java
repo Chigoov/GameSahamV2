@@ -5004,8 +5004,23 @@ public final class TradingFacade {
         Account personal = getPersonalAccount();
         String pId = personal != null ? personal.getId() : "";
         JSONArray arr = new JSONArray();
-        for (LoanContract l : installmentLoanManager.getAllLoans()) {
-            arr.put(l.toJsonObject());
+        for (LoanContract loan : installmentLoanManager.getAllLoans()) {
+            JSONObject contract = loan.toJsonObject();
+            Account source = accounts.get(loan.getAccountId());
+            if (source != null) {
+                contract.put("paymentAccountId", source.getId()).put("paymentAccountName", source.getName());
+                if (source.getType() == AccountType.COMPANY) {
+                    for (var company : companyManager.getAllCompanies()) {
+                        if (source.getId().equals(company.getAccountId())) {
+                            contract.put("borrowerName", company.getName());
+                            break;
+                        }
+                    }
+                } else if (source.getType() == AccountType.PERSONAL) {
+                    contract.put("borrowerName", source.getName());
+                }
+            }
+            arr.put(contract);
         }
         JSONObject res = new JSONObject();
         res.put("success", true);

@@ -2735,11 +2735,14 @@
                 document.querySelector('.app-scroll').scrollTop = scrollPositions.aset || 0;
             };
             const createCategoryAccHero = () => {
-                const accHero = node('div', 'card');
-                accHero.style.cssText = 'padding:10px 14px; margin-bottom:12px; background:var(--surface); display:flex; justify-content:space-between; align-items:center;';
+                const accHero = node('div', 'card portfolio-category-account');
                 const accName = currentAccount ? (currentAccount.type === 'CLIENT' ? 'Klien: ' + currentAccount.name : (currentAccount.name || 'Pribadi')) : 'Pribadi';
                 const availCash = portfolio?.cash?.IDR?.available || 'Belum tersedia';
-                accHero.innerHTML = `<div><small style="color:var(--text-secondary); font-size:0.7rem;">Konteks Akun</small><strong style="display:block; font-size:0.9rem; color:var(--text);">${accName}</strong></div><div style="text-align:right;"><small style="color:var(--text-secondary); font-size:0.7rem;">Kas Tersedia</small><strong style="display:block; font-size:0.9rem; color:var(--gold);">${availCash}</strong></div>`;
+                const identity = node('div');
+                identity.append(node('small','','Konteks Akun'),node('strong','',accName));
+                const cash = node('div');
+                cash.append(node('small','','Kas Tersedia'),node('strong','',availCash));
+                accHero.append(identity,cash);
                 return accHero;
             };
             const renderSubcategoryPage = cat => {
@@ -8024,6 +8027,7 @@
                     h.textContent = `${({'LOAN-PERS-01': 'Pinjaman Pribadi Multiguna', 'LOAN-PERS-02': 'Pembiayaan Tunai Personal', 'LOAN-CORP-01': 'Kredit Modal Kerja Usaha'})[l.productId] || 'Pinjaman'} (#${l.id})`;
                     card.append(h);
 
+                    renderLoanAccountContext(card,l);
                     flowText(card, 'Status', l.status);
                     flowText(card, 'Plafon awal', l.originalPrincipal);
                     flowText(card, 'Sisa pokok utang', l.remainingPrincipal);
@@ -8291,9 +8295,15 @@
         updateProduct();
     }
 
+    function renderLoanAccountContext(panel, loan) {
+        flowText(panel,'Peminjam',loan.borrowerName || 'Nama peminjam tidak tersedia');
+        flowText(panel,'Akun sumber cicilan',loan.paymentAccountName || 'Akun sumber cicilan tidak tersedia');
+    }
+
     function openPayInstallmentModal(loan) {
         if (deferViewRead(openPayInstallmentModal, ...arguments)) return;
         const panel = showFlow(`Bayar cicilan · #${loan.id}`);
+        renderLoanAccountContext(panel,loan);
         flowText(panel, 'Sisa pokok utang', loan.remainingPrincipal);
         flowText(panel, 'Bunga + penalti tertunggak', `${loan.accruedInterest} + ${loan.accruedPenalty}`);
         flowText(panel, 'Total pelunasan penuh', loan.totalPayoff);
@@ -9345,6 +9355,7 @@
         const today = gameDateKey(latestSnapshot.clock.timestamp);
         const list = node('div','timeline-events');
         let dates;
+        let dateError;
         if (filterable) {
             const filters = node('div','timeline-filters');
             const search = node('input','input-field'); search.type = 'search';
@@ -9357,6 +9368,10 @@
             periods.forEach(([value,label]) => period.append(new Option(label,value)));
             period.value = state.period;
             dates = node('div','timeline-filters');
+            dateError = node('p','negative timeline-date-error');
+            dateError.id = 'timeline-date-error';
+            dateError.setAttribute('role','alert');
+            dateError.hidden = true;
             for (const [key,label] of [['from','Dari tanggal'],['to','Sampai tanggal']]) {
                 const field = node('label','',label);
                 const input = node('input','input-field'); input.type = 'date'; input.value = state[key] || today;
@@ -9365,7 +9380,7 @@
                 field.append(input); dates.append(field);
             }
             filters.append(search,category,period);
-            card.append(filters,dates);
+            card.append(filters,dates,dateError);
             search.oninput = () => { state.query = search.value; render(); };
             category.onchange = () => { state.kind = category.value; render(); };
             period.onchange = () => { state.period = period.value; render(); };
@@ -9392,6 +9407,21 @@
             list.replaceChildren();
             let lastDay = '';
             const [from,to] = bounds();
+            const invalidDates = state.period === 'custom' && from > to;
+            if (dateError) {
+                dateError.hidden = !invalidDates;
+                dateError.textContent = invalidDates ? 'Tanggal Dari harus sama dengan atau sebelum tanggal Sampai.' : '';
+                dates.querySelectorAll('input').forEach(input => {
+                    if (invalidDates) {
+                        input.setAttribute('aria-invalid','true');
+                        input.setAttribute('aria-describedby',dateError.id);
+                    } else {
+                        input.removeAttribute('aria-invalid');
+                        input.removeAttribute('aria-describedby');
+                    }
+                });
+            }
+            if (invalidDates) return;
             const query = state.query.trim().toLocaleLowerCase('id-ID');
             for (const event of events) {
                 const day = event.timestamp != null ? gameDateKey(event.timestamp) : '';
@@ -9419,6 +9449,8 @@
                     if (event.order) { openStoredOrder(event.order,back); return; }
                     const details = showFlow('Rincian mutasi dana');
                     details.returnTo = back;
+                    flowText(details,'Akun',event.entry.accountName || 'Nama akun tidak tersedia');
+                    flowText(details,'Mata uang',event.entry.currency || 'Mata uang tidak tersedia');
                     flowText(details,'Aktivitas',event.entry.description || event.label);
                     flowText(details,'Jumlah',event.value);
                     flowText(details,'Saldo setelah mutasi',event.entry.balanceAfter);
