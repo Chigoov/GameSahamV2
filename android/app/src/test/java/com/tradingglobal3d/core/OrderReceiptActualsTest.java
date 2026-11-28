@@ -31,6 +31,7 @@ public class OrderReceiptActualsTest {
   assertTrue(g.submitOrder(order).isSuccess);
   JSONObject receipt=new JSONObject(new TradingWebBridge(g).getOrderStatus("RECEIPT-REQUEST"));
   assertEquals("FILLED",receipt.getString("status"));
+  assertEquals(g.getGameTimestamp(),receipt.getLong("completedAt"));
   assertEquals(0,new BigDecimal("2720000").compareTo(new BigDecimal(receipt.getString("filledValueRaw"))));
   assertEquals(0,new BigDecimal("4080").compareTo(new BigDecimal(receipt.getString("actualFeeRaw"))));
   assertEquals(0,new BigDecimal("2724080").compareTo(new BigDecimal(receipt.getString("cashImpactRaw"))));
@@ -43,6 +44,7 @@ public class OrderReceiptActualsTest {
   assertEquals(0,new BigDecimal("4550").compareTo(fills.get(1).getSellerFee().getAmount()));
   assertTrue(g.reconcileAll());g.save();assertTrue(g.load());
   JSONObject restored=new JSONObject(new TradingWebBridge(g).getOrderStatus("RECEIPT-REQUEST"));
+  assertEquals(receipt.getLong("completedAt"),restored.getLong("completedAt"));
   assertEquals(receipt.getString("actualFeeRaw"),restored.getString("actualFeeRaw"));
   assertEquals(receipt.getString("cashImpactRaw"),restored.getString("cashImpactRaw"));
  }
@@ -95,13 +97,34 @@ public class OrderReceiptActualsTest {
    JSONObject fill=state.getJSONArray("fills").getJSONObject(i);
    fill.remove("buyerFee"); fill.remove("sellerFee");
   }
+  org.json.JSONArray savedOrders = g.getOrderManager().exportState();
+  for (int i = 0; i < savedOrders.length(); i++) savedOrders.getJSONObject(i).remove("completedAt");
+  g.getOrderManager().restoreState(savedOrders, g.getCatalog(), g.getMarketEngine());
   g.getMarketEngine().restoreState(new org.json.JSONArray().put(state),g.getCatalog(),g.getOrderManager());
   JSONObject receipt=new JSONObject(new TradingWebBridge(g).getOrderStatus("LEGACY-REQUEST"));
+  assertNull(g.getOrderManager().getOrderByRequest("LEGACY-REQUEST").getCompletedAt());
+  assertEquals(receipt.getLong("lastExecutionAt"), receipt.getLong("completedAt"));
+  state.getJSONArray("fills").remove(0);
+  g.getMarketEngine().restoreState(new org.json.JSONArray().put(state),g.getCatalog(),g.getOrderManager());
+  assertFalse(new JSONObject(new TradingWebBridge(g).getOrderStatus("LEGACY-REQUEST")).has("completedAt"));
   assertEquals("FILLED",receipt.getString("status"));
   assertEquals("900000",receipt.getString("filledValueRaw"));
   assertFalse(receipt.getBoolean("feeDataAvailable"));
   assertTrue(receipt.isNull("actualFeeRaw"));
   assertTrue(receipt.isNull("cashImpactRaw"));
+ }
+
+ @Test public void finalFillUsesItsOwnGameTimeAndRetriesDoNotReplaceIt() {
+  Order order = Order.createLimit("MULTI-TIME", "IDX:BBCA", "QA", OrderSide.BUY, Money.of(9000, Currency.IDR), 200, 1000L);
+  order.applyFill(100, 2000L);
+  assertEquals(OrderStatus.PARTIALLY_FILLED, order.getStatus());
+  assertNull(order.getCompletedAt());
+  order.applyFill(100, 3000L);
+  order.applyFill(100, 4000L);
+  order.setStatus(OrderStatus.CANCELLED, 5000L);
+  assertEquals(OrderStatus.FILLED, order.getStatus());
+  assertEquals(200, order.getFilledQuantity());
+  assertEquals(Long.valueOf(3000L), order.getCompletedAt());
  }
 
  @Test public void openOrderHasNoSyntheticFillAmounts() throws Exception {
@@ -147,6 +170,7 @@ public class OrderReceiptActualsTest {
   assertEquals("REJECTED",submitted.getString("status"));
   JSONObject receipt=new JSONObject(new TradingWebBridge(g).getOrderStatus("REJECT-RECEIPT"));
   assertEquals("REJECTED",receipt.getString("status"));
+  assertEquals(g.getGameTimestamp(), receipt.getLong("completedAt"));
   assertEquals(0,receipt.getLong("filledQuantity"));
   assertTrue(receipt.isNull("filledValueRaw"));
   assertTrue(receipt.isNull("actualFeeRaw"));
@@ -166,6 +190,7 @@ public class OrderReceiptActualsTest {
   g.getOrderManager().getOrderByRequest("EXPIRED-RECEIPT").setStatus(OrderStatus.EXPIRED);
   JSONObject receipt=new JSONObject(new TradingWebBridge(g).getOrderStatus("EXPIRED-RECEIPT"));
   assertEquals("EXPIRED",receipt.getString("status"));
+  assertFalse(receipt.has("completedAt"));
   assertEquals(0,receipt.getLong("filledQuantity"));
   assertFalse(receipt.getBoolean("canCancel"));
   assertTrue(receipt.isNull("filledValueRaw"));
@@ -200,16 +225,26 @@ public class OrderReceiptActualsTest {
   assertTrue(receipt.getBoolean("canCancel"));
   assertTrue(buyer.getReservedCash(Currency.IDR).isPositive());
 
+  assertFalse(receipt.has("completedAt"));
+  long cancelledAt = g.getGameTimestamp();
+  assertTrue(cancelledAt > submitted.getLong("createdAt"));
+
   // Pembatalan manual oleh pemain melepaskan reservasi kas
   JSONObject cancelled = new JSONObject(bridge.cancelOrder("LIFECYCLE-EXPIRY-REQ"));
   assertEquals("CANCELLED", cancelled.getString("status"));
   assertEquals(Money.zero(Currency.IDR), buyer.getReservedCash(Currency.IDR));
   assertEquals(initialCash, buyer.getTotalCash(Currency.IDR));
+  JSONObject completed = new JSONObject(bridge.getOrderStatus("LIFECYCLE-EXPIRY-REQ"));
+  assertEquals(cancelledAt, completed.getLong("completedAt"));
+  assertFalse(g.cancelOrder(g.getOrderManager().getOrderByRequest("LIFECYCLE-EXPIRY-REQ")));
+  assertEquals(cancelledAt, new JSONObject(bridge.getOrderStatus("LIFECYCLE-EXPIRY-REQ")).getLong("completedAt"));
 
   g.save();
   assertTrue(g.load());
   JSONObject restored = new JSONObject(new TradingWebBridge(g).getOrderStatus("LIFECYCLE-EXPIRY-REQ"));
   assertEquals("CANCELLED", restored.getString("status"));
   assertFalse(restored.getBoolean("canCancel"));
+  assertEquals(cancelledAt, restored.getLong("completedAt"));
+  assertEquals(submitted.getLong("createdAt"), restored.getLong("createdAt"));
  }
 }

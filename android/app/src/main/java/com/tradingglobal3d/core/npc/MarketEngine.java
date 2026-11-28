@@ -176,14 +176,18 @@ public final class MarketEngine {
      * Pembatalan order yang masih terbuka di buku antrean.
      */
     public synchronized boolean cancelOrder(Order order, Account account) {
-        OrderBook book = books.get(order.getInstrumentId());
-        if (book == null) return false;
-        return matchingEngine.cancelOrder(order, account, book);
+        return cancelOrder(order, account, null);
     }
 
-    public synchronized boolean expireOrder(Order order, Account account) {
+    public synchronized boolean cancelOrder(Order order, Account account, Long gameTimestamp) {
         OrderBook book = books.get(order.getInstrumentId());
-        return matchingEngine.expireOrder(order, account, book);
+        if (book == null) return false;
+        return matchingEngine.cancelOrder(order, account, book, gameTimestamp);
+    }
+
+    public synchronized boolean expireOrder(Order order, Account account, long gameTimestamp) {
+        OrderBook book = books.get(order.getInstrumentId());
+        return matchingEngine.expireOrder(order, account, book, gameTimestamp);
     }
 
     /**
@@ -305,9 +309,9 @@ public final class MarketEngine {
                     fundDailyOrder(taker, takerAccount, instrument, book, ledger, timestamp);
                     MatchingEngine.OrderResult taken = matchingEngine.submitOrder(taker, takerAccount, instrument, book, ledger, participants, timestamp);
                     if (!taken.isSuccess) throw new IllegalStateException("Transaksi harian ditolak: " + taken.message);
-                    if (!taker.getStatus().isFinal()) matchingEngine.cancelOrder(taker, takerAccount, book);
+                    if (!taker.getStatus().isFinal()) matchingEngine.cancelOrder(taker, takerAccount, book, timestamp);
                 }
-                if (!maker.getStatus().isFinal()) matchingEngine.cancelOrder(maker, makerAccount, book);
+                if (!maker.getStatus().isFinal()) matchingEngine.cancelOrder(maker, makerAccount, book, timestamp);
                 if (book.getHaltState() != TradingHaltState.NORMAL) break;
             }
             if (book.getHaltState() == TradingHaltState.NORMAL && (instrument.getCurrentPrice().equals(instrument.getPreviousClosePrice())

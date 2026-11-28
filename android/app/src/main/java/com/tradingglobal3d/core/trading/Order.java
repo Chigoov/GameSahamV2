@@ -27,6 +27,7 @@ public final class Order {
 
     private long filledQuantity;
     private OrderStatus status;
+    private Long completedAt;
 
     public Order(String id, String requestId, String accountId, String instrumentId,
                  OrderSide side, OrderType type, Money limitPrice, Money triggerPrice,
@@ -68,6 +69,7 @@ public final class Order {
     public Money getReservedMoney() { return reservedMoney; }
     public long getFilledQuantity() { return filledQuantity; }
     public OrderStatus getStatus() { return status; }
+    public Long getCompletedAt() { return completedAt; }
 
     public long getRemainingQuantity() {
         return totalQuantity - filledQuantity;
@@ -76,27 +78,31 @@ public final class Order {
     public boolean isBuy() { return side == OrderSide.BUY; }
     public boolean isSell() { return side == OrderSide.SELL; }
 
-    public void applyFill(long fillQty) {
-        if (fillQty <= 0) return;
-        this.filledQuantity += fillQty;
-        if (this.filledQuantity >= this.totalQuantity) {
-            this.status = OrderStatus.FILLED;
-        } else {
-            this.status = OrderStatus.PARTIALLY_FILLED;
-        }
+    public void applyFill(long fillQty, Long gameTimestamp) {
+        if (fillQty <= 0 || status.isFinal()) return;
+        filledQuantity += fillQty;
+        setStatus(filledQuantity >= totalQuantity ? OrderStatus.FILLED : OrderStatus.PARTIALLY_FILLED, gameTimestamp);
     }
 
     public void cancel() {
-        if (!status.isFinal()) {
-            this.status = OrderStatus.CANCELLED;
-        }
+        setStatus(OrderStatus.CANCELLED);
     }
 
     public void setStatus(OrderStatus newStatus) {
-        if (this.status != null && this.status.isFinal() && newStatus != this.status) {
-            return;
+        setStatus(newStatus, null);
+    }
+
+    public void setStatus(OrderStatus newStatus, Long gameTimestamp) {
+        if (status.isFinal()) return;
+        status = newStatus;
+        if (newStatus.isFinal() && gameTimestamp != null && gameTimestamp >= createdAt) {
+            completedAt = gameTimestamp;
         }
-        this.status = newStatus;
+    }
+
+    void restoreExecution(long filled, OrderStatus savedStatus, Long savedCompletedAt) {
+        filledQuantity = filled;
+        setStatus(savedStatus, savedCompletedAt);
     }
 
     public void setReservedMoney(Money reserved) {

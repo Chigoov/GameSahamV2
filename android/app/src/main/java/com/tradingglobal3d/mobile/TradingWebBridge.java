@@ -2402,6 +2402,7 @@ public final class TradingWebBridge {
                 result.put(new JSONObject().put("accountId", entry.getAccountId()).put("id", entry.getId())
                         .put("requestId", entry.getRequestId()).put("timestamp", entry.getTimestamp())
                         .put("type", entry.getType().name()).put("amount", entry.getAmount().format())
+                        .put("currency", entry.getAmount().getCurrency().name())
                         .put("credit", entry.isCredit()).put("balanceAfter", entry.getBalanceAfter().format())
                         .put("description", entry.getDescription()));
             }
@@ -2431,7 +2432,10 @@ public final class TradingWebBridge {
             Currency currency = instrument.getCurrency();
             BigDecimal filledValue = BigDecimal.ZERO;
             BigDecimal actualFee = BigDecimal.ZERO;
+            BigDecimal realizedNet = BigDecimal.ZERO;
+            boolean realizedAvailable = !order.isBuy();
             long filledQuantity = 0;
+            long lastExecutionAt = Long.MIN_VALUE;
             boolean feeDataAvailable = true;
             com.tradingglobal3d.core.npc.MarketEngine market = facade.getMarketEngine();
             com.tradingglobal3d.core.trading.OrderBook book = market.getBook(order.getInstrumentId());
@@ -2441,12 +2445,19 @@ public final class TradingWebBridge {
                         : order.getId().equals(fill.getSellOrderId());
                 if (!belongsToOrder) continue;
                 filledQuantity = Math.addExact(filledQuantity, fill.getQuantity());
+                lastExecutionAt = Math.max(lastExecutionAt, fill.getTimestamp());
                 filledValue = filledValue.add(fill.getPrice().getAmount().multiply(BigDecimal.valueOf(fill.getQuantity())));
                 Money fee = order.isBuy() ? fill.getBuyerFee() : fill.getSellerFee();
+                if (!order.isBuy()) {
+                    Money realized = fill.getSellerRealizedNetPnL();
+                    if (realized == null) realizedAvailable = false;
+                    else realizedNet = realizedNet.add(realized.getAmount());
+                }
                 if (fee == null) feeDataAvailable = false;
                 else actualFee = actualFee.add(fee.getAmount());
             }
-            feeDataAvailable = feeDataAvailable && filledQuantity == order.getFilledQuantity() && filledQuantity > 0;
+            boolean executionComplete = filledQuantity == order.getFilledQuantity() && filledQuantity > 0;
+            feeDataAvailable = feeDataAvailable && executionComplete;
             JSONObject result = new JSONObject().put("success", true).put("orderId", order.getId()).put("requestId", order.getRequestId())
                     .put("accountId", order.getAccountId()).put("instrumentId", order.getInstrumentId())
                     .put("status", order.getStatus().name()).put("filledQuantity", order.getFilledQuantity())
@@ -2455,7 +2466,24 @@ public final class TradingWebBridge {
                     .put("canCancel", !order.getStatus().isFinal())
                     .put("side", order.getSide().name()).put("type", order.getType().name())
                     .put("quantity", order.getTotalQuantity()).put("createdAt", order.getCreatedAt())
-                    .put("currency", currency.name()).put("feeDataAvailable", feeDataAvailable);
+                    .put("currency", currency.name()).put("lotSize", instrument.getLotSize()).put("feeDataAvailable", feeDataAvailable);
+            result.put("executionDataComplete", executionComplete);
+            if (executionComplete) result.put("lastExecutionAt", lastExecutionAt);
+            Long completedAt = order.getCompletedAt();
+            if (completedAt == null && order.getStatus() == OrderStatus.FILLED && executionComplete
+                    && filledQuantity == order.getTotalQuantity() && lastExecutionAt >= order.getCreatedAt()) {
+                completedAt = lastExecutionAt;
+            }
+            if (completedAt != null) result.put("completedAt", completedAt);
+            if (executionComplete && realizedAvailable) result.put("realizedNetPnlRaw", realizedNet.toPlainString());
+            if (order.getType() == OrderType.LIMIT && order.getLimitPrice() != null)
+                result.put("limitPriceRaw", order.getLimitPrice().getAmount().toPlainString());
+            if (order.isBuy()) {
+                Money held = !order.getStatus().isFinal() && order.getReservedMoney() != null
+                        ? order.getReservedMoney() : Money.zero(currency);
+                result.put("orderCashHeldRaw", held.getAmount().toPlainString())
+                        .put("accountCashAvailableRaw", facade.getAccount(order.getAccountId()).getAvailableCash(currency).getAmount().toPlainString());
+            }
             String[] funding = order.getId().split("-", 4);
             if (funding.length == 4 && "LEVERAGE".equals(funding[0])
                     && ("2".equals(funding[1]) || "3".equals(funding[1])) && funding[3].equals(order.getRequestId())) {
@@ -2464,7 +2492,7 @@ public final class TradingWebBridge {
                         .put("marginPrincipalRaw", principal.toPlainString())
                         .put("ownCashRaw", feeDataAvailable ? filledValue.add(actualFee).subtract(principal).toPlainString() : JSONObject.NULL);
             }
-            if (filledQuantity > 0) {
+            if (executionComplete) {
                 result.put("filledValueRaw", filledValue.toPlainString())
                         .put("filledValue", new Money(filledValue, currency).format())
                         .put("averageFillPriceRaw", filledValue.divide(BigDecimal.valueOf(filledQuantity), 6, java.math.RoundingMode.HALF_UP).toPlainString())

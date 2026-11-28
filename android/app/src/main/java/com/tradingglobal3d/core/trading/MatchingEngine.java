@@ -150,7 +150,51 @@ public final class MatchingEngine {
                 .put("timestamp", timestamp).put("expiresAt", timestamp + 30000)
                 .put("haltState", book.getHaltState().name()).put("waitingForTrigger", waiting)
                 .put("warning", "Estimasi antrean pasar game, bukan jaminan fill. Validasi saldo, pasar dan mandat diulang saat kirim.");
+        if (order.isSell()) {
+            result.put("sellEstimate", previewSale(order, account, instrument, cashImpact, fee, vwap, remaining));
+        }
         return result;
+    }
+
+    private org.json.JSONObject previewSale(Order order, Account account, Instrument instrument,
+                                          Money bookNet, Money bookFee, BigDecimal vwap, long remaining) throws org.json.JSONException {
+        OrderType type = order.getType();
+        if (type == OrderType.STOP_LOSS || type == OrderType.TAKE_PROFIT) {
+            return new org.json.JSONObject().put("kind", "TRIGGER").put("price", order.getTriggerPrice().format());
+        }
+        if (type == OrderType.MARKET && (remaining != 0 || vwap == null)) {
+            return new org.json.JSONObject().put("kind", "INSUFFICIENT_BOOK");
+        }
+
+        long quantity = order.getTotalQuantity();
+        Currency currency = instrument.getCurrency();
+        Money fee = bookFee;
+        Money net = bookNet;
+        String price;
+        if (type == OrderType.LIMIT) {
+            Money limit = order.getLimitPrice();
+            Money gross = limit.multiply(BigDecimal.valueOf(quantity));
+            fee = gross.multiply(resolveFeeRate(order, account, instrument, SELL_FEE_RATE, false));
+            net = gross.subtract(fee);
+            price = limit.format();
+        } else {
+            price = new Money(vwap, currency).format();
+        }
+        org.json.JSONObject estimate = new org.json.JSONObject().put("kind", type.name())
+                .put("price", price).put("fee", fee.format()).put("net", net.format());
+        Position position = account.getPosition(instrument.getId());
+        if (position != null && position.getQuantity() >= quantity && position.getAverageCost().signum() > 0) {
+            Money basis = new Money(position.getAverageCost().multiply(BigDecimal.valueOf(quantity)), currency)
+                    .add(position.previewAcquisitionFeeAllocation(quantity));
+            if (basis.isPositive()) {
+                Money profit = net.subtract(basis);
+                BigDecimal percent = profit.getAmount().multiply(BigDecimal.valueOf(100))
+                        .divide(basis.getAmount(), 2, RoundingMode.HALF_UP);
+                estimate.put("basis", basis.format()).put("pnl", profit.format())
+                        .put("pnlSign", profit.getAmount().signum()).put("pnlPercent", percent.toPlainString());
+            }
+        }
+        return estimate;
     }
 
     /**
@@ -172,14 +216,14 @@ public final class MatchingEngine {
 
         String validationError = validateOrder(order, account, instrument);
         if (validationError != null) {
-            order.setStatus(OrderStatus.REJECTED);
+            order.setStatus(OrderStatus.REJECTED, gameTimestamp);
             return new OrderResult(order, false, validationError, Collections.emptyList());
         }
 
         if (book.getHaltState() == TradingHaltState.NORMAL) {
             String settlementError = validateCounterparties(order, account, instrument, book, allAccounts);
             if (settlementError != null) {
-                order.setStatus(OrderStatus.REJECTED);
+                order.setStatus(OrderStatus.REJECTED, gameTimestamp);
                 return new OrderResult(order, false, settlementError, Collections.emptyList());
             }
         }
@@ -218,7 +262,7 @@ public final class MatchingEngine {
             }
 
             if (account.getAvailableCash(currency).isLessThan(totalRequired)) {
-                order.setStatus(OrderStatus.REJECTED);
+                order.setStatus(OrderStatus.REJECTED, gameTimestamp);
                 return new OrderResult(order, false, "Saldo kas " + currency + " tidak mencukupi untuk order beli", Collections.emptyList());
             }
             account.reserveCash(totalRequired);
@@ -235,7 +279,7 @@ public final class MatchingEngine {
                 }
             }
             if (pos == null || pos.getQuantity() - committedShares < order.getTotalQuantity()) {
-                order.setStatus(OrderStatus.REJECTED);
+                order.setStatus(OrderStatus.REJECTED, gameTimestamp);
                 return new OrderResult(order, false, "Jumlah lembar saham tidak mencukupi untuk order jual", Collections.emptyList());
             }
         }
@@ -246,7 +290,7 @@ public final class MatchingEngine {
                 book.addLimitOrder(order);
                 return new OrderResult(order, true, "Pasar sedang Halt/Suspensi; Order limit masuk antrean lelang", Collections.emptyList());
             } else {
-                order.setStatus(OrderStatus.REJECTED);
+                order.setStatus(OrderStatus.REJECTED, gameTimestamp);
                 if (order.isBuy()) account.releaseReservedCash(order.getReservedMoney());
                 return new OrderResult(order, false, "Market order ditolak saat instrumen sedang Halt/Suspensi", Collections.emptyList());
             }
@@ -263,7 +307,7 @@ public final class MatchingEngine {
             if (marketStyle) {
                 // AU28: Preflight full-fill AON also for triggered orders (STOP_LOSS & TAKE_PROFIT) and MARKET orders
                 if (!canFillPlayerGreedily(order, instrument, book, allAccounts)) {
-                    order.cancel();
+                    order.setStatus(OrderStatus.CANCELLED, gameTimestamp);
                     if (order.isBuy() && order.getReservedMoney() != null && order.getReservedMoney().isPositive()) {
                         account.releaseReservedCash(order.getReservedMoney());
                         order.setReservedMoney(Money.zero(currency));
@@ -273,7 +317,7 @@ public final class MatchingEngine {
                 if (order.isBuy()) {
                     matchBuyOrder(order, account, instrument, book, ledger, allAccounts, fills, gameTimestamp);
                     if (order.getRemainingQuantity() > 0) {
-                        order.cancel();
+                        order.setStatus(OrderStatus.CANCELLED, gameTimestamp);
                         if (order.getReservedMoney() != null && order.getReservedMoney().isPositive()) {
                             account.releaseReservedCash(order.getReservedMoney());
                             order.setReservedMoney(Money.zero(currency));
@@ -282,7 +326,7 @@ public final class MatchingEngine {
                 } else {
                     matchSellOrder(order, account, instrument, book, ledger, allAccounts, fills, gameTimestamp);
                     if (order.getRemainingQuantity() > 0) {
-                        order.cancel();
+                        order.setStatus(OrderStatus.CANCELLED, gameTimestamp);
                     }
                 }
                 boolean hasFill = !fills.isEmpty();
@@ -340,7 +384,7 @@ public final class MatchingEngine {
                     if (order.getType() == OrderType.LIMIT) {
                         book.addLimitOrder(order);
                     } else {
-                        order.cancel();
+                        order.setStatus(OrderStatus.CANCELLED, gameTimestamp);
                         if (order.isBuy() && order.getReservedMoney() != null && order.getReservedMoney().isPositive()) {
                             account.releaseReservedCash(order.getReservedMoney());
                             order.setReservedMoney(Money.zero(currency));
@@ -366,7 +410,7 @@ public final class MatchingEngine {
             if (order.getType() == OrderType.LIMIT) {
                 book.addLimitOrder(order);
             } else if (order.getType() != OrderType.LIMIT) {
-                order.cancel();
+                order.setStatus(OrderStatus.CANCELLED, gameTimestamp);
                 if (order.isBuy()) {
                     Money remainingReserved = order.getReservedMoney();
                     if (remainingReserved != null && remainingReserved.isPositive()) {
@@ -470,9 +514,9 @@ public final class MatchingEngine {
             sellerPos.addSell(matchQty, execPriceAmount);
 
             // 3. Update orders & fills
-            buyerOrder.applyFill(matchQty);
+            buyerOrder.applyFill(matchQty, timestamp);
             releaseCompletedBuyReservation(buyerOrder, buyer);
-            sellerOrder.applyFill(matchQty);
+            sellerOrder.applyFill(matchQty, timestamp);
 
             TradeFill fill = new TradeFill(
                     "FILL-" + System.nanoTime(),
@@ -653,9 +697,9 @@ public final class MatchingEngine {
                 sellerPos.addSell(matchQty, askPrice);
 
                 // Update orders & fills
-                buyOrder.applyFill(matchQty);
+                buyOrder.applyFill(matchQty, timestamp);
                 releaseCompletedBuyReservation(buyOrder, buyer);
-                makerSell.applyFill(matchQty);
+                makerSell.applyFill(matchQty, timestamp);
 
                 TradeFill fill = new TradeFill(
                         "FILL-" + System.nanoTime(),
@@ -774,8 +818,8 @@ public final class MatchingEngine {
                 buyerPos.addBuy(matchQty, bidPrice, buyFee);
                 sellerPos.addSell(matchQty, bidPrice);
 
-                sellOrder.applyFill(matchQty);
-                makerBuy.applyFill(matchQty);
+                sellOrder.applyFill(matchQty, timestamp);
+                makerBuy.applyFill(matchQty, timestamp);
                 releaseCompletedBuyReservation(makerBuy, buyer);
 
                 TradeFill fill = new TradeFill(
@@ -832,11 +876,11 @@ public final class MatchingEngine {
     /**
      * Pembatalan order yang belum terisi penuh.
      */
-    public synchronized boolean cancelOrder(Order order, Account account, OrderBook book) {
+    public synchronized boolean cancelOrder(Order order, Account account, OrderBook book, Long gameTimestamp) {
         if (order.getStatus().isFinal()) return false;
-        boolean removed = book.cancelOrder(order.getId());
+        boolean removed = book.finishOrder(order.getId(), OrderStatus.CANCELLED, gameTimestamp);
         if (removed) {
-            order.cancel();
+            order.setStatus(OrderStatus.CANCELLED, gameTimestamp);
             if (order.isBuy()) {
                 Money remainingReserved = order.getReservedMoney();
                 if (remainingReserved != null && remainingReserved.isPositive()) {
@@ -848,10 +892,10 @@ public final class MatchingEngine {
         return removed;
     }
 
-    public synchronized boolean expireOrder(Order order, Account account, OrderBook book) {
+    public synchronized boolean expireOrder(Order order, Account account, OrderBook book, Long gameTimestamp) {
         if (order.getStatus().isFinal()) return false;
-        if (book != null) book.cancelOrder(order.getId());
-        order.setStatus(OrderStatus.EXPIRED);
+        if (book != null) book.finishOrder(order.getId(), OrderStatus.EXPIRED, gameTimestamp);
+        order.setStatus(OrderStatus.EXPIRED, gameTimestamp);
         if (order.isBuy()) {
             Money remainingReserved = order.getReservedMoney();
             if (remainingReserved != null && remainingReserved.isPositive()) {
@@ -998,9 +1042,9 @@ public final class MatchingEngine {
                 ledger.recordMutation("AUCTION-SELL-" + System.nanoTime(), seller, LedgerEntryType.TRADE_SELL, tradeValue, true, gameTimestamp, "Lelang Jual " + matchQty + " " + instrument.getTicker());
                 ledger.recordMutation("AUCTION-SELLFEE-" + System.nanoTime(), seller, LedgerEntryType.TRANSACTION_FEE, sellFee, false, gameTimestamp, "Biaya Lelang " + instrument.getTicker());
 
-                buyerOrder.applyFill(matchQty);
+                buyerOrder.applyFill(matchQty, gameTimestamp);
                 releaseCompletedBuyReservation(buyerOrder, buyer);
-                sellerOrder.applyFill(matchQty);
+                sellerOrder.applyFill(matchQty, gameTimestamp);
 
                 TradeFill fill = new TradeFill(
                         "AUCTION-FILL-" + System.nanoTime(),

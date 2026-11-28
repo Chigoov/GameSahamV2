@@ -1353,6 +1353,9 @@ public final class TradingFacade {
         Order adaptive = adaptiveLiquidityQuote(order, account, instrument);
         JSONObject preview = marketEngine.getMatchingEngine().previewOrder(order, account, instrument,
                 adaptive == null ? book : withAdaptiveQuote(book, adaptive), clock.getGameTimestamp(), accounts);
+        if (order.isSell() && order.getType() == OrderType.MARKET && !clock.isTradingOpenFor(instrument.getExchange())) {
+            preview.put("sellEstimate", new JSONObject().put("kind", "SESSION_CLOSED"));
+        }
         return preview.put("mode", gameMode.getDisplayName());
     }
 
@@ -1425,7 +1428,7 @@ public final class TradingFacade {
                     "Status permintaan yang sudah diterima", Collections.emptyList());
         }
         if (recoveryRequired) {
-            order.setStatus(OrderStatus.REJECTED);
+            order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
             if (!openingQueuedOrder) orderManager.registerOrder(order);
             return new MatchingEngine.OrderResult(order, false,
                     "Penyimpanan data memerlukan pemulihan; transaksi baru diblokir sementara.", Collections.emptyList());
@@ -1445,7 +1448,7 @@ public final class TradingFacade {
         }
         String accessError = orderSectorAccessError(order, acc, inst);
         if (accessError != null) {
-            order.setStatus(OrderStatus.REJECTED);
+            order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
             if (!openingQueuedOrder) orderManager.registerOrder(order);
             return new MatchingEngine.OrderResult(order, false, accessError, Collections.emptyList());
         }
@@ -1453,7 +1456,7 @@ public final class TradingFacade {
             Position position = acc.getPosition(inst.getId());
             long committed = getCommittedShares(acc.getId(), inst.getId());
             if (position == null || position.getQuantity() - committed < order.getTotalQuantity()) {
-                order.setStatus(OrderStatus.REJECTED);
+                order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
                 if (!openingQueuedOrder) orderManager.registerOrder(order);
                 return new MatchingEngine.OrderResult(order, false,
                         "Saham telah direservasi oleh aksi korporasi atau order jual aktif", Collections.emptyList());
@@ -1463,7 +1466,7 @@ public final class TradingFacade {
         applySectorFeeDiscount(order, acc, inst);
         String validationError = MatchingEngine.validateOrder(order, acc, inst);
         if (validationError != null) {
-            order.setStatus(OrderStatus.REJECTED);
+            order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
             if (!openingQueuedOrder) orderManager.registerOrder(order);
             return new MatchingEngine.OrderResult(order, false, validationError, Collections.emptyList());
         }
@@ -1476,7 +1479,7 @@ public final class TradingFacade {
                 FirmManager.ValidationResult val = firmManager.validateOrder(mandate, acc, order, inst, fxService.getMidRate(), pendingBuys);
                 if (!val.isValid) {
                     mandate.adjustTrust(-5);
-                    order.setStatus(OrderStatus.REJECTED);
+                    order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
                     if (!openingQueuedOrder) orderManager.registerOrder(order);
                     return new MatchingEngine.OrderResult(order, false, "Ditolak Mandat Klien: " + val.reason, Collections.emptyList());
                 }
@@ -1512,7 +1515,7 @@ public final class TradingFacade {
         if (!isMarketOpen && gameMode != GameMode.HISTORICAL_REPLAY) {
             OrderBook book = marketEngine.getOrCreateBook(inst);
             if (book != null && book.getHaltState() == TradingHaltState.SUSPENDED_CIRCUIT_BREAKER && order.getType() != OrderType.LIMIT) {
-                order.setStatus(OrderStatus.REJECTED);
+                order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
                 return new MatchingEngine.OrderResult(order, false, "Saham " + inst.getTicker() + " sedang disuspensi; order ditolak", Collections.emptyList());
             }
 
@@ -1524,7 +1527,7 @@ public final class TradingFacade {
                 Money totalRequired = order.getType() == OrderType.LIMIT
                         ? MatchingEngine.requiredLimitBuyReservation(order, inst) : new Money(nominal.add(fee), currency);
                 if (acc.getAvailableCash(currency).isLessThan(totalRequired)) {
-                    order.setStatus(OrderStatus.REJECTED);
+                    order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
                     return new MatchingEngine.OrderResult(order, false, "Saldo kas " + currency + " tidak mencukupi untuk order beli", Collections.emptyList());
                 }
                 acc.reserveCash(totalRequired);
@@ -1738,9 +1741,10 @@ public final class TradingFacade {
     private boolean cancelOrderInternal(Order order) {
         Account acc = accounts.get(order.getAccountId());
         if (acc == null) return false;
+        long gameTimestamp = clock.getGameTimestamp();
         if (order.isAwaitingMarketOpen() && !order.getStatus().isFinal()) {
             order.setAwaitingMarketOpen(false);
-            order.cancel();
+            order.setStatus(OrderStatus.CANCELLED, gameTimestamp);
             Money reserved = order.getReservedMoney();
             if (reserved != null && reserved.isPositive()) {
                 acc.releaseReservedCash(reserved);
@@ -1748,8 +1752,8 @@ public final class TradingFacade {
             }
             return true;
         }
-        if (orderManager.cancelPendingTrigger(order.getRequestId())) return true;
-        return marketEngine.cancelOrder(order, acc);
+        if (orderManager.finishPendingTrigger(order.getRequestId(), OrderStatus.CANCELLED, gameTimestamp)) return true;
+        return marketEngine.cancelOrder(order, acc, gameTimestamp);
     }
 
     public synchronized int expireDayOrders() {
@@ -1778,10 +1782,8 @@ public final class TradingFacade {
                         continue;
                     }
                     if (order.getStatus() == OrderStatus.PENDING_TRIGGER) {
-                        orderManager.cancelPendingTrigger(order.getRequestId());
-                        order.setStatus(OrderStatus.EXPIRED);
-                        count++;
-                    } else if (marketEngine.expireOrder(order, account)) {
+                        if (orderManager.finishPendingTrigger(order.getRequestId(), OrderStatus.EXPIRED, clock.getGameTimestamp())) count++;
+                    } else if (marketEngine.expireOrder(order, account, clock.getGameTimestamp())) {
                         count++;
                     }
                 }
@@ -1868,7 +1870,7 @@ public final class TradingFacade {
             if (order.getId().startsWith("REPLAY-MM-") && !order.getStatus().isFinal()
                     && (bar == null || order.getLimitPrice().getAmount().compareTo(bar.getOpen().add(order.isBuy() ? tick.negate() : tick)) != 0
                         || java.time.Instant.ofEpochMilli(order.getCreatedAt()).atOffset(java.time.ZoneOffset.ofHours(7)).toLocalDate().isBefore(clock.getCurrentDate())
-                        || !clock.getCurrentTime().isBefore(LocalTime.of(16, 0)))) marketEngine.cancelOrder(order, dealer);
+                        || !clock.getCurrentTime().isBefore(LocalTime.of(16, 0)))) marketEngine.cancelOrder(order, dealer, clock.getGameTimestamp());
         if (bar == null || !bar.getDate().equals(clock.getCurrentDate()) || clock.getCurrentTime().isBefore(LocalTime.of(9, 0))
                 || !clock.getCurrentTime().isBefore(LocalTime.of(16, 0))) return;
         // ponytail: finite opening-reference quotes, not reconstructed intraday liquidity from daily volume.
@@ -2205,7 +2207,8 @@ public final class TradingFacade {
                         allotmentValStr = sub.getReservedMoney().subtract(sub.getRefundMoney()).format();
                     }
                 }
-                if (sub.getStatus() == IpoSubscription.SubscriptionStatus.REFUNDED)
+                if (sub.getStatus() == IpoSubscription.SubscriptionStatus.REFUNDED
+                        || sub.getStatus() == IpoSubscription.SubscriptionStatus.CANCELLED)
                     allotmentValStr = Money.zero(sub.getReservedMoney().getCurrency()).format();
                 Money refund = sub.getRefundMoney() != null ? sub.getRefundMoney() : Money.zero(sub.getReservedMoney().getCurrency());
                 if (sub.getStatus() == IpoSubscription.SubscriptionStatus.CANCELLED) refund = sub.getReservedMoney();
@@ -2221,7 +2224,8 @@ public final class TradingFacade {
                         .put("ipoId", sub.getIpoId())
                         .put("ticker", ipo != null ? ipo.getTicker() : sub.getIpoId())
                         .put("companyName", ipo != null ? ipo.getCompanyName() : "")
-                        .put("currency", ipo != null ? ipo.getCurrency().name() : "IDR")
+                        .put("currency", sub.getReservedMoney().getCurrency().name())
+                        .put("accountId", sub.getAccountId())
                         .put("orderedLots", sub.getOrderedLots())
                         .put("allottedLots", sub.getAllottedLots())
                         .put("price", priceStr)
@@ -2975,7 +2979,7 @@ public final class TradingFacade {
             order.setAwaitingMarketOpen(false);
             try { submitOrder(order, true, false); }
             catch (IllegalArgumentException | IllegalStateException invalidOrder) {
-                order.setStatus(OrderStatus.REJECTED);
+                order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
             }
         }
     }
@@ -4922,9 +4926,17 @@ public final class TradingFacade {
         p2.put("disbursementFee", "0.5% (provisi cair)");
         arr.put(p2);
 
+        JSONObject personalCash = new JSONObject(p1.toString())
+                .put("productId", "LOAN-PERS-02").put("name", "Pinjaman pribadi")
+                .put("description", "Pembiayaan kas pribadi tanpa agunan.");
+        personalCash.put("minPrincipalRaw", InstallmentLoanManager.MIN_PRINCIPAL_IDR);
+        for (int i = 0; i < arr.length(); i++)
+            arr.getJSONObject(i).put("minPrincipalRaw", InstallmentLoanManager.MIN_PRINCIPAL_IDR);
+
         JSONObject res = new JSONObject();
         res.put("success", true);
         res.put("products", arr);
+        res.put("personalCashProduct", personalCash);
         return res;
     }
 

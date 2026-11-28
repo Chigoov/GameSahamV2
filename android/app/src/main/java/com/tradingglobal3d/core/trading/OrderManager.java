@@ -46,6 +46,7 @@ public final class OrderManager {
                     .put("quantity", o.getTotalQuantity()).put("filled", o.getFilledQuantity()).put("createdAt", o.getCreatedAt())
                     .put("status", o.getStatus().name()).put("awaitingMarketOpen", o.isAwaitingMarketOpen()).put("feeDiscountPercent", o.getFeeDiscountPercent())
                     .put("boosterApplied", o.isBoosterApplied())
+                    .put("completedAt", o.getCompletedAt())
                     .put("reserved", o.getReservedMoney() == null ? org.json.JSONObject.NULL : o.getReservedMoney().getAmount().toPlainString()));
         }
         return result;
@@ -66,8 +67,8 @@ public final class OrderManager {
                     p.isNull("reserved") ? null : new Money(new java.math.BigDecimal(p.getString("reserved")), c));
             order.setFeeDiscountPercent(p.optDouble("feeDiscountPercent", 0.0));
             order.setBoosterApplied(p.optBoolean("boosterApplied", false));
-            order.applyFill(p.getLong("filled"));
-            order.setStatus(OrderStatus.valueOf(p.getString("status")));
+            order.restoreExecution(p.getLong("filled"), OrderStatus.valueOf(p.getString("status")),
+                    p.isNull("completedAt") ? null : p.getLong("completedAt"));
             boolean legacyWaitingMarket = order.getType() == OrderType.MARKET && order.getStatus() == OrderStatus.OPEN;
             order.setAwaitingMarketOpen(p.optBoolean("awaitingMarketOpen", legacyWaitingMarket));
             if (order.isAwaitingMarketOpen()) {
@@ -82,9 +83,14 @@ public final class OrderManager {
     }
 
     public synchronized boolean cancelPendingTrigger(String requestId) {
+        return finishPendingTrigger(requestId, OrderStatus.CANCELLED, null);
+    }
+
+    public synchronized boolean finishPendingTrigger(String requestId, OrderStatus terminalStatus, Long gameTimestamp) {
+        if (!terminalStatus.isFinal()) throw new IllegalArgumentException("Status pemicu belum akhir");
         Order order = getOrderByRequest(requestId);
         if (order == null || order.getStatus() != OrderStatus.PENDING_TRIGGER) return false;
-        order.cancel();
+        order.setStatus(terminalStatus, gameTimestamp);
         activeTriggerOrders.remove(order);
         return true;
     }

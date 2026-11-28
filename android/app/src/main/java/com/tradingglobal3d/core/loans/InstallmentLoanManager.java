@@ -58,13 +58,15 @@ public final class InstallmentLoanManager {
                 throw new IllegalArgumentException("Agunan tidak mempunyai pinjaman aktif");
         }
     }
+    public static final long MIN_PRINCIPAL_IDR = 1_000_000;
+
     private void validateProduct(String productId, Account account, Money principal, int tenor) {
         Objects.requireNonNull(account); Objects.requireNonNull(principal);
         boolean personal = "LOAN-PERS-01".equals(productId) || "LOAN-PERS-02".equals(productId);
         boolean corporate = "LOAN-CORP-01".equals(productId);
         if ((!personal && !corporate) || (personal && account.getType() != AccountType.PERSONAL)
                 || (corporate && account.getType() != AccountType.COMPANY) || principal.getCurrency() != Currency.IDR
-                || principal.isLessThan(Money.of(1_000_000, Currency.IDR)) || (tenor != 7 && tenor != 14 && tenor != 30))
+                || principal.isLessThan(Money.of(MIN_PRINCIPAL_IDR, Currency.IDR)) || (tenor != 7 && tenor != 14 && tenor != 30))
             throw new IllegalArgumentException("Produk, akun, pokok atau tenor tidak sah");
     }
     private String payload(String productId, Account account, Money principal, int tenor, CollectibleItem collateral) {
@@ -108,7 +110,8 @@ public final class InstallmentLoanManager {
                 .put("principalRaw", principal.getAmount().toPlainString()).put("maxPrincipalRaw", maximum.getAmount().toPlainString())
                 .put("feeRaw", fee.getAmount().toPlainString()).put("netCashRaw", principal.subtract(fee).getAmount().toPlainString())
                 .put("tenorDays", tenor).put("collateralId", collateral == null ? JSONObject.NULL : collateral.getId())
-                .put("eligibilityRule", collateral == null ? "ACTUAL_COMPANY_CASHFLOW_LESS_OUTSTANDING" : "HALF_NET_COLLECTION_VALUE")
+                .put("eligibilityRule", collateral != null ? "HALF_NET_COLLECTION_VALUE" :
+                        account.getType() == AccountType.PERSONAL ? "PERSONAL_LIMIT_LESS_OUTSTANDING" : "ACTUAL_COMPANY_CASHFLOW_LESS_OUTSTANDING")
                 .put("currency", "IDR")
                 .put("dailyRateRaw", dailyRate.toPlainString())
                 .put("dailyRate", String.format(Locale.ROOT, "%.3f%% / hari (%.2f%% p.a.)", (currentMacroLoanRateAnnual / 365.0), currentMacroLoanRateAnnual))

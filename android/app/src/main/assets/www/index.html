@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Game Saham 2D Portrait</title>
-    <link rel="stylesheet" href="style.css?v=tycoon-6">
+    <link rel="stylesheet" href="style.css?v=portofolio-order-2">
 </head>
 <body>
     <!-- Container Toast Notifikasi Realtime / Feedback Transaksi (Referensi Visual & UX) -->
@@ -41,23 +41,30 @@
 
         <!-- 1. VIEW: BERANDA (S04) -->
         <section id="view-beranda" class="screen-view active">
-            <div class="page-heading">
+            <div class="page-heading home-heading">
                 <div>
                     <h1 id="home-date" style="font-size:1.25rem; font-weight:700; color:var(--text);">Hari 1</h1>
                 </div>
+                <img src="images/portrait/beranda-kota.webp" alt="" class="portrait-banner" decoding="async">
             </div>
             <section class="card wealth-hero" aria-label="Ringkasan kekayaan pribadi">
-                <div class="hero-top">
-                    <span class="eyebrow">TOTAL KEKAYAAN BERSIH</span>
+                <div class="home-cash-spotlight">
+                    <h2>Kas tersedia</h2>
+                    <strong id="home-avail-cash">Memuat…</strong>
                 </div>
-                <div id="home-net-worth" class="metric-hero">Memuat…</div>
-                <p class="hero-caption">Portofolio Saham, Kas & Usaha (IDR)</p>
-                <div class="hero-cash">
-                    <div><small>Kas IDR Total</small><strong id="home-total-cash">Memuat…</strong></div>
-                    <div><small>Tersedia</small><strong id="home-avail-cash">Memuat…</strong></div>
-                    <div id="home-reserved-cash-btn" role="button" tabindex="0" style="cursor:pointer;" aria-label="Lihat rincian dana tertahan"><small style="display:block;">Tertahan</small><strong id="home-reserved-cash">Memuat…</strong></div>
-                    <div><small>Utang Pinjaman</small><strong id="home-liabilities" style="color:var(--text-muted);">Memuat…</strong></div>
-                </div>
+                <dl class="home-balance-details">
+                    <div><dt><button type="button" class="home-balance-button" id="home-net-worth-btn">Total kekayaan bersih <strong id="home-net-worth">Memuat…</strong></button></dt></div>
+                    <div><dt><button type="button" class="home-balance-button" id="home-total-cash-btn">Kas IDR Total <strong id="home-total-cash">Memuat…</strong></button></dt></div>
+                    <div><dt><button type="button" class="home-balance-button" id="home-liabilities-btn">Utang Pinjaman <strong id="home-liabilities">Memuat…</strong></button></dt></div>
+                    <div><dt><button type="button" class="home-balance-button" id="home-reserved-cash-btn" aria-label="Lihat rincian dana tertahan">Tertahan <strong id="home-reserved-cash">Memuat…</strong></button></dt></div>
+                </dl>
+            </section>
+
+            <section class="card career-card" aria-labelledby="career-agenda-title">
+                <div class="section-heading"><div><span class="eyebrow">PERJALANAN KARIER</span><h2 id="career-agenda-title">Kariermu</h2></div><button id="header-level-chip" class="level-chip" aria-label="Buka level dan pencapaian"><strong id="header-level-val">Lv. 1</strong><small id="header-xp-val">Memuat XP</small></button></div>
+                <p id="home-career-state">Memuat progres…</p>
+                <div class="xp-track" id="home-xp-track" role="progressbar" aria-label="XP menuju level berikutnya" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>
+                <div class="section-heading"><span id="home-mission-progress" class="metric-sub">Memuat misi</span><button id="btn-career" class="text-button">Lihat misi <span aria-hidden="true">→</span></button></div>
             </section>
 
             <!-- Modul Sponsor Harian (Desain Selaras dengan Seluruh Kartu) -->
@@ -73,13 +80,6 @@
                 <button id="btn-claim-sponsor" class="btn-primary" style="font-weight:700;">Klaim Rp 25.000.000</button>
             </section>
 
-            <section class="card career-card" aria-labelledby="career-agenda-title">
-                <div class="section-heading"><div><span class="eyebrow">PERJALANAN KARIER</span><h2 id="career-agenda-title">Kariermu</h2></div><button id="header-level-chip" class="level-chip" aria-label="Buka level dan pencapaian"><strong id="header-level-val">Lv. 1</strong><small id="header-xp-val">Memuat XP</small></button></div>
-                <p id="home-career-state">Memuat progres…</p>
-                <div class="xp-track" id="home-xp-track" role="progressbar" aria-label="XP menuju level berikutnya" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>
-                <div class="section-heading"><span id="home-mission-progress" class="metric-sub">Memuat misi</span><button id="btn-career" class="text-button">Lihat misi <span aria-hidden="true">→</span></button></div>
-            </section>
-
             <div class="section-heading"><h2>Aksi Prioritas</h2><span class="eyebrow">HARI INI</span></div>
             <div class="quick-grid" style="margin-bottom:16px;">
                 <button id="btn-reports" class="shortcut"><span aria-hidden="true">▤</span><strong>Laporan Harian</strong><small>Hasil & aktivitas ↗</small></button>
@@ -93,27 +93,21 @@
         </section>
 
         <!-- 2. COMBINED VIEW: PASAR & PORTOFOLIO -->
-        <section id="view-pasar_porto" class="screen-view">
-            <!-- Header Tab Switcher (Pasar vs Portofolio) Sesuai Mockup -->
-            <div class="pasar-porto-header" style="margin-bottom:12px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                    <h1 id="pasar-porto-title" style="font-size:1.25rem; font-weight:700; color:#FFF; margin:0;">Pasar & Portofolio</h1>
-                </div>
-                <div class="subtab-pills-bar" style="display:flex; gap:8px; background:rgba(0,0,0,0.35); padding:4px; border-radius:12px; border:1px solid var(--border);">
-                    <button type="button" class="subtab-pill active" id="subtab-btn-pasar" aria-pressed="true" style="flex:1; padding:8px 0; font-size:0.9rem; font-weight:700;">Pasar</button>
-                    <button type="button" class="subtab-pill" id="subtab-btn-porto" aria-pressed="false" style="flex:1; padding:8px 0; font-size:0.9rem; font-weight:700;">Portofolio</button>
-                </div>
-            </div>
-
-            <!-- Subtab 1: PASAR -->
+        <section id="view-pasar" class="screen-view" aria-label="Pasar">
             <div id="subtab-content-pasar" style="display:block;">
                 <!-- Indeks Gabungan -->
-                <h2 class="card-title" style="font-size:0.95rem; margin-bottom:6px;">Indeks Pasar Utama</h2>
+                <div class="market-index-heading">
+                    <h2 class="card-title">Indeks Pasar Utama</h2>
+                    <img src="images/portrait/pasar-bursa.webp" alt="" class="portrait-banner" decoding="async" loading="lazy">
+                </div>
                 <div id="indices-row" class="market-ribbon table-scroll" tabindex="0" role="region" aria-label="Daftar indeks pasar, geser untuk melihat lainnya"></div>
-                <div class="market-highlights" id="market-highlights"></div>
-                <div class="market-tools"><button id="btn-order-history" class="shortcut"><span aria-hidden="true">≡</span><strong>Order</strong></button><button id="btn-ipo-center" class="shortcut"><span aria-hidden="true">↗</span><strong>IPO</strong></button><button id="btn-reksa-dana" class="shortcut"><span aria-hidden="true">📊</span><strong>Reksa Dana</strong></button><button id="btn-multiasset" class="shortcut"><span aria-hidden="true">◈</span><strong>Multi-aset</strong></button></div>
 
-                <!-- Search & Filter Controls (Cleaned & Streamlined) -->
+                <div class="market-tools"><button id="btn-order-history" class="shortcut"><span aria-hidden="true">≡</span><strong>Order</strong></button><button id="btn-ipo-center" class="shortcut"><img class="portrait-icon" src="images/portrait/icon_nav_ipo.svg" alt=""><strong>IPO</strong></button><button id="btn-reksa-dana" class="shortcut"><span aria-hidden="true">📊</span><strong>Reksa Dana</strong></button><button id="btn-multiasset" class="shortcut"><span aria-hidden="true">◈</span><strong>Multi-aset</strong></button></div>
+                <details class="market-movers-disclosure">
+                    <summary>Penguat &amp; Pelemah</summary>
+                    <div class="market-highlights" id="market-highlights"></div>
+                </details>
+                <h2 class="card-title market-list-title">Daftar Saham</h2>
                 <div class="market-filter-card" style="margin-bottom:12px;">
                     <input id="search-stock-input" class="input-field" style="margin:0 0 8px 0;" type="search" aria-label="Cari saham" placeholder="Cari kode atau nama emiten">
                     <div class="filter-chips-bar" style="display:flex; gap:6px; overflow-x:auto; padding-bottom:4px;">
@@ -132,23 +126,15 @@
                 <div id="stock-list-container"></div>
             </div>
 
-            <!-- Subtab 2: PORTOFOLIO -->
-            <div id="subtab-content-porto" style="display:none;">
-                <div class="card" id="portfolio-summary-card">
-                    <div class="card-title">Ringkasan Portofolio & FX</div>
-                    <p>Snapshot akun belum dimuat.</p>
-                </div>
-
-                <div class="card">
-                    <h2 class="card-title">Kepemilikan saham</h2>
-                    <div id="portfolio-positions-list"></div>
-                </div>
+        </section>
+        <section id="view-aset" class="screen-view" aria-label="Portofolio">
+            <div class="page-heading"><h1 class="portfolio-page-title">Portofolio</h1></div>
+            <div class="card" id="portfolio-summary-card"><p>Memuat portofolio…</p></div>
+            <div class="card" id="portfolio-position-panel" hidden>
+                <h2 class="card-title">Kepemilikan saham</h2>
+                <div id="portfolio-positions-list"></div>
             </div>
         </section>
-
-        <!-- Dummy invisible anchors for backward compatibility -->
-        <section id="view-pasar" style="display:none !important;"></section>
-        <section id="view-aset" style="display:none !important;"></section>
 
         <!-- 3. VIEW: FIRMA & KLIEN (S19) -->
         <section id="view-firma" class="screen-view">
@@ -175,7 +161,7 @@
                 </div>
             </div>
             <div class="keuangan-subnav">
-                <button class="subtab-pill active" id="keuangan-subtab-makro" data-keuangan-subtab="makro">🌐 Iklim & Warta</button>
+                <button class="subtab-pill active" id="keuangan-subtab-makro" data-keuangan-subtab="makro"><img class="portrait-icon" src="images/portrait/icon_nav_warta.svg" alt=""> Iklim & Warta</button>
                 <button class="subtab-pill" id="keuangan-subtab-radar" data-keuangan-subtab="radar">Riset</button>
                 <button class="subtab-pill" id="keuangan-subtab-bank" data-keuangan-subtab="bank">🏦 Deposito Bank</button>
                 <button class="subtab-pill" id="keuangan-subtab-kalender" data-keuangan-subtab="kalender">📅 Kalender</button>
@@ -201,15 +187,9 @@
         <button class="nav-item active" data-tab="beranda" aria-current="page"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m3 10 9-7 9 7v10H3zM9 20v-7h6v7"/></svg>
             <span>Beranda</span>
         </button>
-        <button class="nav-item" data-tab="pasar_porto" data-tab-name="pasar_porto"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 20V4M4 20h17M7 15l5-5 4 2 5-7M17 5h4v4"/></svg>
-            <span>Pasar & Porto</span>
-        </button>
-        <button class="nav-item" data-tab="firma" data-tab-name="bisnis"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 21V5h10v16M14 10h6v11M2 21h20M7 8h4M7 12h4M7 16h4M17 13v2"/></svg>
-            <span>Bisnis</span>
-        </button>
-        <button class="nav-item" data-tab="keuangan" data-tab-name="keuangan"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12 17 7M12 3v3M21 12h-3M3 12h3"/></svg>
-            <span>Keuangan</span>
-        </button>
+        <button class="nav-item" data-tab="pasar"><span class="nav-icon portrait-nav-icon" aria-hidden="true" style="--icon:url(images/portrait/icon_nav_pasar.svg)"></span><span>Pasar</span></button>
+        <button class="nav-item" data-tab="aset"><span class="nav-icon portrait-nav-icon" aria-hidden="true" style="--icon:url(images/portrait/icon_nav_keuangan.svg)"></span><span>Portofolio</span></button>
+        <button class="nav-item" data-tab="firma" data-tab-name="bisnis"><span class="nav-icon portrait-nav-icon" aria-hidden="true" style="--icon:url(images/portrait/icon_nav_bisnis.svg)"></span><span>Bisnis</span></button>
         <button class="nav-item" data-tab="riset" data-tab-name="lainnya"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 3h16v18H4zM8 7h8M8 11h8M8 15h4"/></svg>
             <span>Lainnya</span>
         </button>
@@ -217,7 +197,7 @@
 
     <div id="order-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="order-ticket-title">
         <div class="modal-sheet order-ticket">
-            <header class="order-ticket-header"><button id="btn-close-modal" aria-label="Tutup tiket order">‹</button><h2 id="order-ticket-title">Order saham</h2><button id="btn-order-types" aria-haspopup="dialog">Limit ▾</button></header>
+            <header class="order-ticket-header"><button id="btn-close-modal" aria-label="Tutup tiket order"><img class="portrait-icon" src="images/portrait/icon_close_x.svg" alt=""></button><h2 id="order-ticket-title">Order saham</h2><button id="btn-order-types" aria-haspopup="dialog">Limit ▾</button></header>
             <div class="order-ticket-scroll">
                 <div class="order-instrument"><div><strong id="modal-stock-ticker">Memuat instrumen…</strong><small id="order-stock-name"></small></div><strong id="modal-stock-price">Memuat harga…</strong></div>
                 <div class="order-side-control"><button class="side-btn" data-side="BUY" aria-pressed="false">BELI</button><button class="side-btn" data-side="SELL" aria-pressed="false">JUAL</button></div>
@@ -248,6 +228,6 @@
         </div>
     </div>
 
-    <script src="app.js?v=tycoon-3"></script>
+    <script src="app.js?v=portofolio-order-3"></script>
 </body>
 </html>

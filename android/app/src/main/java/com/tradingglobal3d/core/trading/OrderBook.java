@@ -114,12 +114,12 @@ public final class OrderBook {
         return levels;
     }
 
-    public synchronized boolean cancelOrder(String orderId) {
+    public synchronized boolean finishOrder(String orderId, OrderStatus terminalStatus, Long gameTimestamp) {
         // Cek di bids
         for (Queue<Order> queue : bids.values()) {
             for (Order o : queue) {
                 if (o.getId().equals(orderId) && !o.getStatus().isFinal()) {
-                    o.cancel();
+                    o.setStatus(terminalStatus, gameTimestamp);
                     return true;
                 }
             }
@@ -128,7 +128,7 @@ public final class OrderBook {
         for (Queue<Order> queue : asks.values()) {
             for (Order o : queue) {
                 if (o.getId().equals(orderId) && !o.getStatus().isFinal()) {
-                    o.cancel();
+                    o.setStatus(terminalStatus, gameTimestamp);
                     return true;
                 }
             }
@@ -136,7 +136,7 @@ public final class OrderBook {
         // Cek di trigger orders
         for (Order o : triggerOrders) {
             if (o.getId().equals(orderId) && !o.getStatus().isFinal()) {
-                o.cancel();
+                o.setStatus(terminalStatus, gameTimestamp);
                 return true;
             }
         }
