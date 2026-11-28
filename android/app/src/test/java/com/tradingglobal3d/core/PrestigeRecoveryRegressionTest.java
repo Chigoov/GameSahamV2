@@ -22,7 +22,7 @@ public class PrestigeRecoveryRegressionTest {
     private SaveState state(int day) {
         return SaveState.capture(GameMode.INTERNAL_MARKET,
                 new GameClock(LocalDate.of(2026, 10, 20).plusDays(day), LocalTime.of(8, 30)),
-                Collections.emptyList(), new EconomyLedger());
+                Collections.singletonList(new Account("QA-PERSONAL", "QA sintetis", AccountType.PERSONAL, null)), new EconomyLedger());
     }
     @Test public void backupIsExactImmutableAndRecoveryUsesValidatedSave() throws Exception {
         SaveManager saves = SaveManager.forDirectory(temporary.newFolder());
@@ -38,6 +38,12 @@ public class PrestigeRecoveryRegressionTest {
         assertEquals(LocalDate.of(2026, 10, 20), restored.getGameDate());
         assertEquals(restored.toJsonString(), saves.load().getState().toJsonString());
         assertArrayEquals(original, Files.readAllBytes(Paths.get(backup)));
+        SaveState newer = state(3);
+        saves.save(newer);
+        byte[] current = Files.readAllBytes(saves.getSaveFile().toPath());
+        try { saves.save(restored); fail("Ordinary stale writes must remain rejected after rollback"); }
+        catch (IllegalStateException expected) { }
+        assertArrayEquals(current, Files.readAllBytes(saves.getSaveFile().toPath()));
     }
     @Test public void invalidSourceDestinationAndCorruptRecoveryCannotReplacePrimary() throws Exception {
         File base = temporary.newFolder();

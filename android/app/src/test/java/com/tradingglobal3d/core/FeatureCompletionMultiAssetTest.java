@@ -60,7 +60,8 @@ public class FeatureCompletionMultiAssetTest {
         w.ledger.recordMutation("ISSUER-LOSS",w.dealer,LedgerEntryType.TRADE_BUY,w.dealer.getAvailableCash(Currency.IDR),false,quarter,"QA shortage");
         long maturity = w.products.getBond("BOND:FR0091").getMaturityDate().atStartOfDay(ZoneOffset.ofHours(7)).toInstant().toEpochMilli();
         String state = w.service.exportState().toString(); Money cash = w.owner.getTotalCash(Currency.IDR);
-        try { w.service.settleCoupon(w.owner,w.dealer,w.ledger,maturity); fail(); } catch(IllegalStateException expected) { }
+        // AU05: Dealer kas kurang menunda pelunasan tanpa melempar exception pemblokir jam dunia
+        w.service.settleCoupon(w.owner,w.dealer,w.ledger,maturity);
         assertEquals(state,w.service.exportState().toString()); assertEquals(cash,w.owner.getTotalCash(Currency.IDR));
         assertEquals(10,w.owner.getPosition("BOND:FR0091").getQuantity());
         w.ledger.recordMutation("ISSUER-RESCUE",w.dealer,LedgerEntryType.INITIAL_CAPITAL,Money.of(20_000_000,Currency.IDR),true,maturity,"QA recapitalization");

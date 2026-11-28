@@ -53,6 +53,26 @@ public class DomainAccountSaveTest {
     }
 
     @Test
+    public void capturePreservesLedgerHistoryAndReconciliationBeyondFiveThousandEntries() throws Exception {
+        Account account = new Account("QA-LEDGER", "QA", AccountType.PERSONAL, null);
+        EconomyLedger ledger = new EconomyLedger();
+        for (int i = 0; i < 5001; i++) {
+            ledger.recordMutation("QA-" + i, account, LedgerEntryType.TRADE_SELL,
+                    Money.of(1, Currency.IDR), true, i, "QA sintetis");
+        }
+        GameClock clock = new GameClock(LocalDate.of(2026, 1, 1), LocalTime.NOON);
+        SaveState snapshot = SaveState.capture(GameMode.INTERNAL_MARKET, clock,
+                java.util.Collections.singletonList(account), ledger);
+        assertEquals(5001, ledger.getEntries().size());
+        assertTrue(ledger.reconcile(account, Currency.IDR));
+        SaveState restored = SaveState.fromJsonString(snapshot.toJsonString());
+        EconomyLedger restoredLedger = new EconomyLedger();
+        restoredLedger.restoreEntries(restored.getLedgerEntries());
+        assertEquals(5001, restoredLedger.getEntries().size());
+        assertTrue(restoredLedger.reconcile(restored.getAccounts().get(0), Currency.IDR));
+    }
+
+    @Test
     public void testMoneyPrecisionAndFormatting() {
         Money idr = Money.of(1500000.75, Currency.IDR);
         assertEquals(new BigDecimal("1500001"), idr.getAmount());
@@ -168,16 +188,18 @@ public class DomainAccountSaveTest {
 
     @Test
     public void testGameClockAndMarketSessions() {
-        GameClock clock = new GameClock(LocalDate.of(2026, 10, 19), LocalTime.of(8, 40, 0));
-        assertEquals(MarketSession.CLOSED, clock.getCurrentMarketSession());
+        GameClock clock = new GameClock(LocalDate.of(2026, 10, 19), LocalTime.of(9, 0, 0));
+        // IDX sesi reguler pada jam 09:00 WIB
+        assertEquals(MarketSession.SESSION_1, clock.getCurrentMarketSession());
+        assertTrue(clock.getCurrentMarketSession().isOpenForTrading());
 
-        // Play dan tick 10 menit (ke 08:50:00 -> Pre-opening)
+        // Play dan tick 10 menit (ke 09:10:00 — tetap Perdagangan Aktif)
         clock.play();
         clock.tick(600);
-        assertEquals(MarketSession.PRE_OPENING, clock.getCurrentMarketSession());
-        assertFalse(clock.getCurrentMarketSession().isOpenForTrading());
+        assertEquals(MarketSession.SESSION_1, clock.getCurrentMarketSession());
+        assertTrue(clock.getCurrentMarketSession().isOpenForTrading());
 
-        // Tick 15 menit (ke 09:05:00 -> Sesi 1)
+        // Tick 15 menit (ke 09:25:00 — tetap Perdagangan Aktif)
         clock.tick(900);
         assertEquals(MarketSession.SESSION_1, clock.getCurrentMarketSession());
         assertTrue(clock.getCurrentMarketSession().isOpenForTrading());
@@ -185,7 +207,7 @@ public class DomainAccountSaveTest {
         // Pause clock -> waktu tidak bertambah
         clock.pause();
         clock.tick(1000);
-        assertEquals(LocalTime.of(9, 5, 0), clock.getCurrentTime());
+        assertEquals(LocalTime.of(9, 25, 0), clock.getCurrentTime());
     }
 
     @Test
@@ -243,10 +265,13 @@ public class DomainAccountSaveTest {
     public void testWriteFailurePreservesLastAcknowledgedSave() throws Exception {
         facade.save();
         byte[] before = java.nio.file.Files.readAllBytes(saveManager.getSaveFile().toPath());
-        assertTrue(saveManager.getTempFile().mkdir());
+        var backup = saveManager.getBackupFile().toPath();
+        java.nio.file.Files.deleteIfExists(backup);
+        java.nio.file.Files.createDirectory(backup);
+        java.nio.file.Files.write(backup.resolve("block"), new byte[]{1});
         try {
             facade.save();
-            fail("A directory at the temporary path must make the write fail");
+            fail("An occupied backup path must prevent replacement of the primary");
         } catch (java.io.IOException expected) {
             assertArrayEquals(before, java.nio.file.Files.readAllBytes(saveManager.getSaveFile().toPath()));
             assertTrue(saveManager.load().isSuccess());
@@ -270,7 +295,7 @@ public class DomainAccountSaveTest {
         facade.claimMission("MIS-01");
         Account client = facade.acceptClientMandate("MANDATE-01");
         facade.collectClientFees("MANDATE-01");
-        facade.deposit("SUB-USD", facade.getPersonalAccount().getId(), Money.of(1000, Currency.USD), "test");
+        facade.deposit("SUB-USD", facade.getPersonalAccount().getId(), Money.of(250_000, Currency.USD), "test");
         facade.subscribeTerminal(com.tradingglobal3d.core.research.TerminalTier.PRO);
         facade.save();
         TradingFacade loaded = new TradingFacade(saveManager);
@@ -292,10 +317,14 @@ public class DomainAccountSaveTest {
                 new String(java.nio.file.Files.readAllBytes(new File("src/main/assets/data/market_universe.json").toPath()), java.nio.charset.StandardCharsets.UTF_8));
         facade.setCatalog(catalog);
         facade.takeMarginLoan(Money.of(1000000, Currency.IDR));
+        TradingFacade borrowed = new TradingFacade(saveManager);
+        borrowed.setCatalog(catalog);
+        assertTrue(borrowed.load());
+        assertEquals(Money.of(1000000, Currency.IDR), borrowed.getRiskService().getMarginDebt(personal.getId(), Currency.IDR));
         facade.openShortPosition("BBCA", 100);
         com.tradingglobal3d.core.trading.Order order = com.tradingglobal3d.core.trading.Order.createLimit(
                 "SAVE-OPEN", "IDX:BMRI", personal.getId(), com.tradingglobal3d.core.trading.OrderSide.BUY,
-                Money.of(5000, Currency.IDR), 100, 1L);
+                Money.of(6500, Currency.IDR), 100, 1L);
         facade.submitOrder(order);
         Money reserved = personal.getReservedCash(Currency.IDR);
         facade.save();
@@ -309,6 +338,11 @@ public class DomainAccountSaveTest {
         assertTrue(loaded.cancelOrder(loaded.getOrderManager().getActiveOrdersForAccount(personal.getId()).get(0)));
         assertEquals(facade.getRiskService().getShortPosition(personal.getId(), "BBCA").getCollateralLocked(),
                 loaded.getPersonalAccount().getReservedCash(Currency.IDR));
+        loaded.repayMarginLoan(Money.of(1000000, Currency.IDR));
+        TradingFacade repaid = new TradingFacade(saveManager);
+        repaid.setCatalog(catalog);
+        assertTrue(repaid.load());
+        assertEquals(Money.zero(Currency.IDR), repaid.getRiskService().getMarginDebt(personal.getId(), Currency.IDR));
         assertTrue(loaded.reconcileAll());
     }
 
@@ -343,6 +377,7 @@ public class DomainAccountSaveTest {
         facade = new TradingFacade(saveManager);
         facade.setCatalog(com.tradingglobal3d.core.market.InstrumentCatalog.fromJsonString(universe));
         facade.initializeNewGame(GameMode.INTERNAL_MARKET, BigDecimal.valueOf(50_000_000));
+        facade.getClock().advanceGameSeconds(1800); // 09:00 WIB bursa buka
         facade.generateNpcLiquidity();
         com.tradingglobal3d.core.trading.Order buy = com.tradingglobal3d.core.trading.Order.createLimit("BOOK-FILL", "IDX:BBCA",
                 facade.getPersonalAccount().getId(), com.tradingglobal3d.core.trading.OrderSide.BUY, Money.of(11000, Currency.IDR), 100, 1L);
@@ -446,7 +481,9 @@ public class DomainAccountSaveTest {
         assertTrue("Harus berhasil memuat meskipun file utama korup", recoveryResult.isSuccess());
         assertEquals(SaveManager.LoadSource.BACKUP_RECOVERED, recoveryResult.getSource());
 
-        assertTrue(facade3.load());
+        assertFalse(facade3.load());
+        assertTrue(facade3.hasPendingBackupRecoveryOffer());
+        facade3.confirmBackupRecovery();
         // Saldo yang dipulihkan berasal dari snapshot valid sebelum save terakhir
         assertTrue(facade3.getPersonalAccount().getTotalCash(Currency.IDR).isPositive());
         assertTrue(facade3.reconcileAll());
@@ -471,7 +508,8 @@ public class DomainAccountSaveTest {
         // 2. Daftarkan IPO dan pesan 10 lot (kas tertahan Rp 500.000)
         IpoOffering ipo = new IpoOffering(
                 "IPO-SAVE-TEST", "TEST", "Test Company Tbk", Currency.IDR,
-                Money.of(500, Currency.IDR), 100, 50_000, future
+                Money.of(500, Currency.IDR), 100, 50_000,
+                today, future.minusDays(1), future.minusDays(1), future
         );
         facade.getCorporateService().registerIpoOffering(ipo);
         IpoSubscription sub = facade.orderIpo("IPO-SAVE-TEST", 10);
@@ -551,9 +589,6 @@ public class DomainAccountSaveTest {
         assertNotNull(shortPos);
         assertEquals(initialLenderQty - 500, mmPos.getQuantity());
 
-        // Save ke disk
-        facade.save();
-
         // Muat ke facade baru
         TradingFacade restored = new TradingFacade(saveManager);
         restored.setCatalog(catalog);
@@ -576,6 +611,12 @@ public class DomainAccountSaveTest {
         assertNull("Short harus tertutup setelah cover", restored.getRiskService().getShortPosition(restoredPersonal.getId(), "BBCA"));
         assertEquals("Inventori lender harus pulih kembali setelah cover", initialLenderQty, restoredMmPos.getQuantity());
 
+        TradingFacade covered = new TradingFacade(saveManager);
+        covered.setCatalog(catalog);
+        assertTrue(covered.load());
+        assertNull("Penutupan short harus langsung tersimpan tanpa save eksplisit", covered.getRiskService().getShortPosition(personal.getId(), "BBCA"));
+        assertEquals(initialLenderQty, covered.getAccount("ACC-NPC-MM-01").getPosition("IDX:BBCA").getQuantity());
+
         assertTrue(restored.reconcileAll());
     }
 
@@ -583,15 +624,9 @@ public class DomainAccountSaveTest {
     public void testDayCloseAfterReloadDoesNotDuplicateSalaryFeeDividend() throws Exception {
         Account personal = facade.getPersonalAccount();
 
-        // Majukan waktu ke 16:01 WIB
-        facade.getClock().play();
-        facade.getClock().tick((int) java.time.Duration.between(facade.getClock().getCurrentTime(), LocalTime.of(16, 1)).getSeconds());
-        facade.getClock().pause();
-
-        String requestId = "REQ-DAY-CLOSE-ONCE";
-        org.json.JSONObject receipt1 = facade.closeDay(requestId);
+        var receipt1 = GameTestSupport.settleNextDay(facade);
         assertNotNull(receipt1);
-        int ledgerCountBefore = facade.getLedger().getEntries().size();
+        int ledgerCountBefore = facade.getLedger().getEntriesForAccount(personal.getId()).size();
         Money netWorthBefore = personal.getTotalCash(Currency.IDR);
 
         // Save ke disk
@@ -601,14 +636,15 @@ public class DomainAccountSaveTest {
         TradingFacade restored = new TradingFacade(saveManager);
         assertTrue(restored.load());
 
-        // Panggil closeDay dengan requestId yang sama -> harus idempoten (mengembalikan receipt yang sama tanpa menambah mutasi)
-        org.json.JSONObject receipt2 = restored.closeDay(requestId);
+        restored.advanceWorldSecondsForTest(1);
+        var receipt2 = restored.getCareerManager().getSessionReports().get(0);
         assertNotNull(receipt2);
-        assertEquals(receipt1.getString("endingNetWorth"), receipt2.getString("endingNetWorth"));
-        assertEquals(receipt1.getString("salary"), receipt2.getString("salary"));
+        assertEquals(1, restored.getCareerManager().getSessionReports().size());
+        assertEquals(receipt1.getEndingNetWorth(), receipt2.getEndingNetWorth());
+        assertEquals(receipt1.getSalaryReceived(), receipt2.getSalaryReceived());
 
         assertEquals("Ledger tidak boleh bertambah saat request idempoten dipanggil ulang",
-                ledgerCountBefore, restored.getLedger().getEntries().size());
+                ledgerCountBefore, restored.getLedger().getEntriesForAccount(personal.getId()).size());
         assertEquals("Net worth tidak boleh berubah saat request idempoten",
                 netWorthBefore, restored.getPersonalAccount().getTotalCash(Currency.IDR));
 

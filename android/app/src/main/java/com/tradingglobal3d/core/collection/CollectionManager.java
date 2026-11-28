@@ -11,6 +11,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.math.BigDecimal;
 import java.util.*;
 
 /**
@@ -27,6 +28,32 @@ public final class CollectionManager {
 
     private void initDefaultCatalog() {
         catalog.clear();
+        try {
+            String content = com.tradingglobal3d.core.market.HistoricalDatasetLoader.readAssetString("data/katalog_koleksi_150.json");
+            if (content != null) {
+                JSONArray arr = new JSONArray(content);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.getJSONObject(i);
+                    String id = obj.getString("id");
+                    String name = obj.getString("name");
+                    CollectibleItem.Category cat = CollectibleItem.Category.fromCode(obj.getString("category"));
+                    CollectibleItem.Rarity rar = CollectibleItem.Rarity.fromCode(obj.getString("rarity"));
+                    long basePrice = obj.getLong("basePrice");
+                    long maintenance = obj.getLong("dailyMaintenance");
+                    int rep = obj.getInt("reputationBonus");
+                    addDefault(new CollectibleItem(
+                            id, name, cat, rar,
+                            Money.of(basePrice, Currency.IDR),
+                            Money.of(maintenance, Currency.IDR),
+                            rep
+                    ));
+                }
+                if (catalog.size() >= 150) return;
+            }
+        } catch (Throwable err) {
+            System.err.println("Gagal memuat katalog_koleksi_150.json: " + err.getMessage());
+        }
+
         java.io.File jsonFile = new java.io.File("src/main/assets/data/katalog_koleksi_150.json");
         if (!jsonFile.exists()) {
             jsonFile = new java.io.File("android/app/src/main/assets/data/katalog_koleksi_150.json");
@@ -174,12 +201,22 @@ public final class CollectionManager {
 
     public synchronized JSONObject buyItem(String requestId, String itemId, Account account,
             EconomyLedger ledger, CareerManager career, long timestamp) throws JSONException {
-        return trade(requestId, itemId, account, ledger, career, timestamp, true);
+        return trade(requestId, itemId, account, ledger, career, timestamp, true, null);
+    }
+
+    public synchronized JSONObject buyItem(String requestId, String itemId, Account account,
+            EconomyLedger ledger, CareerManager career, long timestamp, BigDecimal expectedPrice) throws JSONException {
+        return trade(requestId, itemId, account, ledger, career, timestamp, true, expectedPrice);
     }
 
     public synchronized JSONObject sellItem(String requestId, String itemId, Account account,
             EconomyLedger ledger, CareerManager career, long timestamp) throws JSONException {
-        return trade(requestId, itemId, account, ledger, career, timestamp, false);
+        return trade(requestId, itemId, account, ledger, career, timestamp, false, null);
+    }
+
+    public synchronized JSONObject sellItem(String requestId, String itemId, Account account,
+            EconomyLedger ledger, CareerManager career, long timestamp, BigDecimal expectedPrice) throws JSONException {
+        return trade(requestId, itemId, account, ledger, career, timestamp, false, expectedPrice);
     }
 
     private void requirePersonal(Account account) {
@@ -188,7 +225,7 @@ public final class CollectionManager {
     }
 
     private JSONObject trade(String requestId, String itemId, Account account, EconomyLedger ledger,
-            CareerManager career, long timestamp, boolean buy) throws JSONException {
+            CareerManager career, long timestamp, boolean buy, BigDecimal expectedPrice) throws JSONException {
         requirePersonal(account);
         Objects.requireNonNull(ledger);
         if (requestId == null || requestId.trim().isEmpty() || requestId.length() > 160)
@@ -211,7 +248,20 @@ public final class CollectionManager {
         if (buy && item.getMaintenanceArrears().isPositive() && !account.getId().equals(item.getOwnerAccountId()))
             throw new IllegalStateException("Tunggakan pemilik sebelumnya belum diselesaikan");
         if (!buy && item.isPledged()) throw new IllegalStateException("Koleksi terikat agunan pinjaman aktif");
+        if (!buy && (item.getCategory() == CollectibleItem.Category.MEMO || item.getBasePrice().isZero()))
+            throw new IllegalStateException("Piala dan memorabilia prestasi tidak dapat dijual kembali");
         Money value = item.getCurrentValuation();
+        if (expectedPrice != null && expectedPrice.compareTo(value.getAmount()) != 0) {
+            return new JSONObject().put("success", false)
+                    .put("status", "STALE_VALUATION")
+                    .put("itemId", itemId)
+                    .put("action", action)
+                    .put("expectedPrice", expectedPrice.toPlainString())
+                    .put("currentValuation", value.getAmount().toPlainString())
+                    .put("message", "Valuasi " + item.getName() + " telah berubah dari "
+                            + expectedPrice.toPlainString() + " menjadi " + value.getAmount().toPlainString()
+                            + ". Silakan tinjau kembali sebelum konfirmasi.");
+        }
         if (buy && account.getAvailableCash(Currency.IDR).isLessThan(value))
             throw new IllegalStateException("Kas pribadi tidak mencukupi untuk membeli koleksi");
         JSONObject receipt = new JSONObject().put("success", true).put("status", "SETTLED")
@@ -240,9 +290,9 @@ public final class CollectionManager {
             if (item.isOwned() && timestamp >= item.getPurchaseTimestamp()) item.accrueMaintenance(day);
             Money due = item.getMaintenanceArrears();
             Money available = personalAccount.getAvailableCash(Currency.IDR);
-            Money payment = due.isLessThan(available) ? due : available;
+            Money payment = (available.isPositive() && due.isLessThan(available)) ? due : (available.isPositive() ? available : Money.zero(Currency.IDR));
             if (payment.isPositive()) {
-                ledger.recordMutation("COL-MAINT:" + item.getId() + ":" + day + ":" + ledger.getEntries().size(),
+                ledger.recordMutation("COL-MAINT:" + item.getId() + ":" + day + ":" + ledger.getEntryCount(),
                         personalAccount, LedgerEntryType.COLLECTION_MAINTENANCE, payment, false, timestamp,
                         "Biaya dan tunggakan pemeliharaan " + item.getName());
                 item.repayMaintenance(payment);
@@ -296,8 +346,23 @@ public final class CollectionManager {
             JSONObject restored = canonical.toJsonObject();
             for (String field : Arrays.asList("currentValuation", "isOwned", "purchasePrice", "purchaseTimestamp",
                     "ownerAccountId", "pledgedLoanId", "maintenanceArrears", "lastMaintenanceDay", "transactionReceipts",
-                    "valuationAnchorDay", "valuationAsOfDay", "valuationAnchorPrice"))
+                    "valuationRule", "valuationAnchorDay", "valuationAsOfDay", "valuationAnchorPrice"))
                 if (obj.has(field)) restored.put(field, obj.get(field));
+            String previousCategory = obj.optString("category");
+            CollectibleItem.Category category = canonical.getCategory();
+            boolean renamedCategory = ("VEHICLE".equals(previousCategory) && (category == CollectibleItem.Category.MOTOR || category == CollectibleItem.Category.MOBIL))
+                    || ("REAL_ESTATE".equals(previousCategory) && (category == CollectibleItem.Category.RUMAH || category == CollectibleItem.Category.KOMERSIAL))
+                    || ("JEWELRY".equals(previousCategory) && category == CollectibleItem.Category.PERMATA)
+                    || ("ART_AND_WATCHES".equals(previousCategory) && (category == CollectibleItem.Category.JAM || category == CollectibleItem.Category.SENI || category == CollectibleItem.Category.ANTIK));
+            if (renamedCategory && obj.optLong("valuationAnchorDay", Long.MIN_VALUE) != Long.MIN_VALUE) {
+                JSONObject legacy = new JSONObject(restored.toString()).put("category", previousCategory);
+                Money verifiedValue = CollectibleItem.fromJsonObject(legacy).getCurrentValuation();
+                // Validate the old rule before reanchoring the exact value under canonical metadata.
+                restored.put("valuationAnchorDay", obj.getLong("valuationAsOfDay"))
+                        .put("valuationAnchorPrice", verifiedValue.getAmount().toPlainString())
+                        .put("valuationRule", category == CollectibleItem.Category.MOTOR || category == CollectibleItem.Category.MOBIL
+                                ? "CATEGORY_CALENDAR_V2" : "CATEGORY_CALENDAR_V1");
+            }
             CollectibleItem item = CollectibleItem.fromJsonObject(restored);
             JSONObject receipts = restored.optJSONObject("transactionReceipts");
             if (receipts != null) {

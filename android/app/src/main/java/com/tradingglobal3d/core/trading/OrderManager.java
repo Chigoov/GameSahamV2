@@ -14,10 +14,12 @@ import java.util.*;
  */
 public final class OrderManager {
     private final Map<String, List<Order>> ordersByAccount = new HashMap<>();
+    private final Map<String, Order> ordersByRequest = new HashMap<>();
     private final List<Order> activeTriggerOrders = new ArrayList<>();
 
     public synchronized void registerOrder(Order order) {
         ordersByAccount.computeIfAbsent(order.getAccountId(), k -> new ArrayList<>()).add(order);
+        ordersByRequest.putIfAbsent(order.getRequestId(), order);
         if (order.getStatus() == OrderStatus.PENDING_TRIGGER) {
             activeTriggerOrders.add(order);
         }
@@ -25,7 +27,12 @@ public final class OrderManager {
 
     public synchronized void reset() {
         ordersByAccount.clear();
+        ordersByRequest.clear();
         activeTriggerOrders.clear();
+    }
+
+    public synchronized boolean hasActiveTriggers() {
+        return !activeTriggerOrders.isEmpty();
     }
 
     public synchronized org.json.JSONArray exportState() throws org.json.JSONException {
@@ -37,14 +44,16 @@ public final class OrderManager {
                     .put("limit", o.getLimitPrice() == null ? org.json.JSONObject.NULL : o.getLimitPrice().getAmount().toPlainString())
                     .put("trigger", o.getTriggerPrice() == null ? org.json.JSONObject.NULL : o.getTriggerPrice().getAmount().toPlainString())
                     .put("quantity", o.getTotalQuantity()).put("filled", o.getFilledQuantity()).put("createdAt", o.getCreatedAt())
-                    .put("status", o.getStatus().name())
+                    .put("status", o.getStatus().name()).put("awaitingMarketOpen", o.isAwaitingMarketOpen()).put("feeDiscountPercent", o.getFeeDiscountPercent())
+                    .put("boosterApplied", o.isBoosterApplied())
+                    .put("completedAt", o.getCompletedAt())
                     .put("reserved", o.getReservedMoney() == null ? org.json.JSONObject.NULL : o.getReservedMoney().getAmount().toPlainString()));
         }
         return result;
     }
 
     public synchronized void restoreState(org.json.JSONArray saved, InstrumentCatalog catalog, MarketEngine market) throws org.json.JSONException {
-        ordersByAccount.clear(); activeTriggerOrders.clear();
+        reset();
         for (int i = 0; i < saved.length(); i++) {
             org.json.JSONObject p = saved.getJSONObject(i);
             Instrument instrument = catalog.getById(p.getString("instrumentId"));
@@ -56,33 +65,48 @@ public final class OrderManager {
                     p.isNull("trigger") ? null : new Money(new java.math.BigDecimal(p.getString("trigger")), c),
                     p.getLong("quantity"), p.getLong("createdAt"),
                     p.isNull("reserved") ? null : new Money(new java.math.BigDecimal(p.getString("reserved")), c));
-            order.applyFill(p.getLong("filled"));
-            order.setStatus(OrderStatus.valueOf(p.getString("status")));
+            order.setFeeDiscountPercent(p.optDouble("feeDiscountPercent", 0.0));
+            order.setBoosterApplied(p.optBoolean("boosterApplied", false));
+            order.restoreExecution(p.getLong("filled"), OrderStatus.valueOf(p.getString("status")),
+                    p.isNull("completedAt") ? null : p.getLong("completedAt"));
+            boolean legacyWaitingMarket = order.getType() == OrderType.MARKET && order.getStatus() == OrderStatus.OPEN;
+            order.setAwaitingMarketOpen(p.optBoolean("awaitingMarketOpen", legacyWaitingMarket));
+            if (order.isAwaitingMarketOpen()) {
+                if (order.getType() != OrderType.MARKET || order.getStatus() != OrderStatus.OPEN || order.getFilledQuantity() != 0)
+                    throw new IllegalArgumentException("Antrean pembukaan save tidak valid");
+                order.setLimitPrice(null);
+            }
             registerOrder(order);
-            if (!order.getStatus().isFinal() && order.getStatus() != OrderStatus.PENDING_TRIGGER)
+            if (!order.isAwaitingMarketOpen() && !order.getStatus().isFinal() && order.getStatus() != OrderStatus.PENDING_TRIGGER)
                 market.getOrCreateBook(instrument).addLimitOrder(order);
         }
     }
 
     public synchronized boolean cancelPendingTrigger(String requestId) {
+        return finishPendingTrigger(requestId, OrderStatus.CANCELLED, null);
+    }
+
+    public synchronized boolean finishPendingTrigger(String requestId, OrderStatus terminalStatus, Long gameTimestamp) {
+        if (!terminalStatus.isFinal()) throw new IllegalArgumentException("Status pemicu belum akhir");
         Order order = getOrderByRequest(requestId);
         if (order == null || order.getStatus() != OrderStatus.PENDING_TRIGGER) return false;
-        order.cancel();
+        order.setStatus(terminalStatus, gameTimestamp);
         activeTriggerOrders.remove(order);
         return true;
     }
 
     public synchronized Order getOrderByRequest(String requestId) {
-        for (List<Order> orders : ordersByAccount.values()) {
-            for (Order order : orders) {
-                if (order.getRequestId().equals(requestId)) return order;
-            }
-        }
-        return null;
+        return ordersByRequest.get(requestId);
     }
 
     public synchronized List<Order> getOrdersForAccount(String accountId) {
         return Collections.unmodifiableList(ordersByAccount.getOrDefault(accountId, Collections.emptyList()));
+    }
+
+    public synchronized List<Order> getAllOrders() {
+        List<Order> all = new ArrayList<>();
+        for (List<Order> list : ordersByAccount.values()) all.addAll(list);
+        return Collections.unmodifiableList(all);
     }
 
     public synchronized List<Order> getActiveOrdersForAccount(String accountId) {

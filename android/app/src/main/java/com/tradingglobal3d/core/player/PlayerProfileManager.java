@@ -19,6 +19,8 @@ public final class PlayerProfileManager {
 
     private String playerName = "Trader Nusantara";
     private String avatarMonogram = "TN";
+    private String equippedAvatar = "avatar_trader_muda.png";
+    private String equippedFrame = "frame_steel.png";
     private int totalTradesExecuted = 0;
     private int profitableTradesCount = 0;
     private int closedTradesCount = 0;
@@ -36,10 +38,12 @@ public final class PlayerProfileManager {
     private Money lifetimeWorstTradePnL = Money.zero(Currency.IDR);
     private final Map<String, JSONObject> prestigeHistory = new LinkedHashMap<>();
 
-    // Preferensi Antarmuka (Aksesibilitas D16)
+    // Preferensi Antarmuka (Aksesibilitas D16) & Tema (Plan 15 B05)
     private String textSize = "100%";
     private boolean highContrast = false;
     private boolean reducedMotion = false;
+    private String theme = "STOCKBIT_DARK";
+    private boolean offlineProgressEnabled = true;
 
     public synchronized void reset() {
         this.playerName = "Trader Nusantara";
@@ -98,6 +102,10 @@ public final class PlayerProfileManager {
     }
     public synchronized String getPlayerName() { return playerName; }
     public synchronized String getAvatarMonogram() { return avatarMonogram; }
+    public synchronized String getEquippedAvatar() { return equippedAvatar; }
+    public synchronized String getEquippedFrame() { return equippedFrame; }
+    public synchronized void setEquippedAvatar(String avatar) { this.equippedAvatar = avatar; }
+    public synchronized void setEquippedFrame(String frame) { this.equippedFrame = frame; }
     public synchronized int getTotalTradesExecuted() { return totalTradesExecuted; }
     public synchronized int getProfitableTradesCount() { return profitableTradesCount; }
     public synchronized Money getBestTradePnL() { return bestTradePnL; }
@@ -172,17 +180,46 @@ public final class PlayerProfileManager {
     }
 
     public synchronized void setPreferences(String textSize, boolean highContrast, boolean reducedMotion) {
+        setPreferences(textSize, highContrast, reducedMotion, this.theme, this.offlineProgressEnabled);
+    }
+
+    public synchronized void setPreferences(String textSize, boolean highContrast, boolean reducedMotion, String theme) {
+        setPreferences(textSize, highContrast, reducedMotion, theme, null);
+    }
+
+    public synchronized void setPreferences(String textSize, boolean highContrast, boolean reducedMotion, String theme, Boolean offlineProgressEnabled) {
         if (textSize != null && !textSize.equals("100%") && !textSize.equals("200%"))
             throw new IllegalArgumentException("Ukuran teks yang tersedia 100% atau 200%");
         if (textSize != null) this.textSize = textSize;
         this.highContrast = highContrast;
         this.reducedMotion = reducedMotion;
+        if (theme != null && (theme.equalsIgnoreCase("EMAS_KLASIK") || theme.equalsIgnoreCase("MIDNIGHT_NEON")
+                || theme.equalsIgnoreCase("STOCKBIT_DARK") || theme.equalsIgnoreCase("STOCKBIT_LIGHT"))) {
+            this.theme = theme.toUpperCase(java.util.Locale.ROOT);
+        }
+        if (offlineProgressEnabled != null) {
+            this.offlineProgressEnabled = offlineProgressEnabled;
+        }
+    }
+
+    public synchronized boolean isOfflineProgressEnabled() {
+        return offlineProgressEnabled;
+    }
+
+    public synchronized void setOfflineProgressEnabled(boolean enabled) {
+        this.offlineProgressEnabled = enabled;
+    }
+
+    public synchronized String getTheme() {
+        return theme;
     }
 
     public synchronized JSONObject toJsonObject() throws JSONException {
         JSONObject obj = new JSONObject();
         obj.put("playerName", playerName);
         obj.put("avatarMonogram", avatarMonogram);
+        obj.put("equippedAvatar", equippedAvatar);
+        obj.put("equippedFrame", equippedFrame);
         obj.put("totalTrades", totalTradesExecuted);
         obj.put("profitableTrades", profitableTradesCount);
         double winRate = closedTradesCount > 0 ? ((double) profitableTradesCount / closedTradesCount) * 100.0 : 0.0;
@@ -207,6 +244,8 @@ public final class PlayerProfileManager {
         prefs.put("textSize", textSize);
         prefs.put("highContrast", highContrast);
         prefs.put("reducedMotion", reducedMotion);
+        prefs.put("theme", theme);
+        prefs.put("offlineProgressEnabled", offlineProgressEnabled);
         obj.put("preferences", prefs);
         return obj;
     }
@@ -231,9 +270,13 @@ public final class PlayerProfileManager {
         obj.put("lifetimeWorstTradePnL", lifetimeWorstTradePnL.getAmount().toPlainString());
         obj.put("prestigeCount", prestigeHistory.size());
         obj.put("prestigeHistory", new JSONArray(exportPrestigeHistory().toString()));
+        obj.put("equippedAvatar", equippedAvatar);
+        obj.put("equippedFrame", equippedFrame);
         obj.put("textSize", textSize);
         obj.put("highContrast", highContrast);
         obj.put("reducedMotion", reducedMotion);
+        obj.put("theme", theme);
+        obj.put("offlineProgressEnabled", offlineProgressEnabled);
         return obj;
     }
 
@@ -241,6 +284,8 @@ public final class PlayerProfileManager {
         if (obj == null) return;
         PlayerProfileManager restored = new PlayerProfileManager();
         restored.setPlayerName(obj.optString("playerName", "Trader Nusantara"));
+        restored.equippedAvatar = obj.optString("equippedAvatar", "avatar_trader_muda.png");
+        restored.equippedFrame = obj.optString("equippedFrame", "frame_steel.png");
         restored.totalTradesExecuted = obj.optInt("totalTradesExecuted", 0);
         restored.profitableTradesCount = obj.optInt("profitableTradesCount", 0);
         restored.closedTradesCount = obj.optInt("closedTradesCount", restored.totalTradesExecuted);
@@ -248,7 +293,7 @@ public final class PlayerProfileManager {
         restored.worstTradePnL = new Money(new BigDecimal(obj.optString("worstTradePnL", "0")), Currency.IDR);
         restored.lifetimePeakNetWorth = new Money(new BigDecimal(obj.optString("lifetimePeakNetWorth", "50000000")), Currency.IDR);
         restored.lifetimeDaysPlayed = obj.optInt("lifetimeDaysPlayed", 1);
-        restored.setPreferences(obj.optString("textSize", "100%"), obj.optBoolean("highContrast", false), obj.optBoolean("reducedMotion", false));
+        restored.setPreferences(obj.optString("textSize", "100%"), obj.optBoolean("highContrast", false), obj.optBoolean("reducedMotion", false), obj.optString("theme", "EMAS_KLASIK"), obj.optBoolean("offlineProgressEnabled", true));
         restored.runDaysPlayed = obj.optInt("runDaysPlayed", restored.lifetimeDaysPlayed);
         restored.lifetimeTradesExecuted = obj.optInt("lifetimeTradesExecuted", restored.totalTradesExecuted);
         restored.lifetimeClosedTradesCount = obj.optInt("lifetimeClosedTradesCount", restored.lifetimeTradesExecuted);
@@ -287,6 +332,8 @@ public final class PlayerProfileManager {
             throw new IllegalArgumentException("Jumlah prestige tidak sesuai riwayat");
         this.playerName = restored.playerName;
         this.avatarMonogram = restored.avatarMonogram;
+        this.equippedAvatar = restored.equippedAvatar;
+        this.equippedFrame = restored.equippedFrame;
         this.totalTradesExecuted = restored.totalTradesExecuted;
         this.profitableTradesCount = restored.profitableTradesCount;
         this.closedTradesCount = restored.closedTradesCount;
@@ -299,6 +346,8 @@ public final class PlayerProfileManager {
         this.textSize = restored.textSize;
         this.highContrast = restored.highContrast;
         this.reducedMotion = restored.reducedMotion;
+        this.theme = restored.theme;
+        this.offlineProgressEnabled = restored.offlineProgressEnabled;
         this.runDaysPlayed = restored.runDaysPlayed;
         this.lifetimeTradesExecuted = restored.lifetimeTradesExecuted;
         this.lifetimeProfitableTradesCount = restored.lifetimeProfitableTradesCount;

@@ -42,6 +42,7 @@ public final class OperatingCompany {
     private int workHours; // 6, 8, 10
     private BenefitTier benefitTier;
     private int morale; // 0 - 100
+    private boolean supplyChainCrisisActive;
     private Money payrollArrears = Money.zero(Currency.IDR);
     private long lastOperationsDay = Long.MIN_VALUE;
     private Money lastRevenue = Money.zero(Currency.IDR);
@@ -75,6 +76,21 @@ public final class OperatingCompany {
     public int getMorale() { return morale; }
     public Collection<Employee> getEmployees() { return Collections.unmodifiableCollection(employees.values()); }
     public long getStaffVersion() { return staffVersion; }
+
+    /**
+     * SINTESA MODUL 3: Skor Daya Saing Perusahaan (Market Competitiveness Score).
+     * Memperhitungkan Level Perusahaan, Fasilitas (Benefit Tier), Jam Kerja, Moral Pegawai, dan Produktivitas Staf/CEO.
+     */
+    public double getMarketCompetitivenessScore() {
+        double moraleWeight = (double) this.morale / 100.0;
+        double benefitBonus = this.benefitTier != null ? this.benefitTier.getMoraleBonus() * 0.5 : 0.0;
+        double productivity = (this.workHours == 10) ? 1.25 : (this.workHours == 6) ? 0.85 : 1.0;
+        for (Employee e : employees.values()) {
+            productivity += (e.getProductivityMultiplier() - 1.0);
+        }
+        double baseScore = (this.level * 20.0) + benefitBonus;
+        return Math.max(5.0, baseScore * moraleWeight * productivity);
+    }
 
     public void setWorkPolicy(int workHours, BenefitTier benefitTier) {
         if (workHours != 6 && workHours != 8 && workHours != 10) {
@@ -126,6 +142,7 @@ public final class OperatingCompany {
             int target = targetMorale();
             morale += Math.max(-5, Math.min(5, target - morale));
         }
+        supplyChainCrisisActive = false;
     }
 
     private int targetMorale() {
@@ -151,15 +168,21 @@ public final class OperatingCompany {
     // ponytail: legacy free-text sectors map to Jasa; canonical new sectors need no registry.
     public String getSectorModel() {
         String normalized = sector.toLowerCase(Locale.ROOT);
+        if (normalized.contains("energi") || normalized.contains("energy")) return "ENERGY";
         if (normalized.contains("manufaktur")) return "MANUFAKTUR";
-        if (normalized.contains("ritel")) return "RITEL";
+        if (normalized.contains("ritel") || normalized.contains("consumer") || normalized.contains("konsumer")) return "RITEL";
         return "JASA";
     }
+
+    public void applySupplyChainCrisis() { supplyChainCrisisActive = true; }
 
     public Money calculateDailyOperatingCost() {
         long base = getSectorModel().equals("MANUFAKTUR") ? 15_000_000L
                 : getSectorModel().equals("RITEL") ? 5_000_000L : 1_000_000L;
-        return Money.of(base, Currency.IDR).multiply(BigDecimal.valueOf(level));
+        Money cost = Money.of(base, Currency.IDR).multiply(BigDecimal.valueOf(level));
+        if (supplyChainCrisisActive && (getSectorModel().equals("MANUFAKTUR") || getSectorModel().equals("RITEL")))
+            cost = cost.multiply(new BigDecimal("1.50"));
+        return cost;
     }
 
     public Money calculateDailyCapacity() {
@@ -183,12 +206,23 @@ public final class OperatingCompany {
     }
 
     public Money calculateDailyRevenue(long day) {
+        return calculateDailyRevenue(day, 1.0);
+    }
+
+    public Money calculateDailyRevenue(long day, double macroMultiplier) {
         // Demand caps sales, so hiring beyond available demand cannot create unlimited revenue.
         long base = getSectorModel().equals("MANUFAKTUR") ? 50_000_000L
                 : getSectorModel().equals("RITEL") ? 20_000_000L : 8_000_000L;
         Money demand = Money.of(base, Currency.IDR).multiply(BigDecimal.valueOf(level)).multiply(getDemandFactor(day));
         Money capacity = calculateDailyCapacity();
-        return capacity.isLessThan(demand) ? capacity : demand;
+        Money sales = capacity.isLessThan(demand) ? capacity : demand;
+        if (supplyChainCrisisActive && getSectorModel().equals("ENERGY")) sales = sales.multiply(new BigDecimal("1.10"));
+
+        // Integrasi Skor Daya Saing Sintesa & Pengali Makro
+        double compRatio = getMarketCompetitivenessScore() / 50.0;
+        double effectiveMultiplier = compRatio * (macroMultiplier > 0 ? macroMultiplier : 1.0);
+        Money rev = sales.multiply(BigDecimal.valueOf(effectiveMultiplier).setScale(4, java.math.RoundingMode.HALF_UP));
+        return rev.isNegative() ? Money.zero(Currency.IDR) : rev;
     }
 
     public Money calculateDailyRevenue() {
@@ -211,7 +245,7 @@ public final class OperatingCompany {
                 .put("benefitTier", benefitTier.name()).put("effectiveRule", "NEXT_DAILY_SETTLEMENT"));
     }
 
-    public JSONObject toJsonObject() throws JSONException {
+    public JSONObject toOverviewJson() throws JSONException {
         JSONObject obj = new JSONObject();
         obj.put("id", id);
         obj.put("name", name);
@@ -221,6 +255,7 @@ public final class OperatingCompany {
         obj.put("workHours", workHours);
         obj.put("benefitTier", benefitTier.name());
         obj.put("morale", morale);
+        obj.put("supplyChainCrisisActive", supplyChainCrisisActive);
         obj.put("sectorModel", getSectorModel());
         obj.put("payrollArrears", payrollArrears.getAmount().toPlainString());
         obj.put("lastOperationsDay", lastOperationsDay);
@@ -233,7 +268,11 @@ public final class OperatingCompany {
         obj.put("dailyRevenue", calculateDailyRevenue().getAmount().toPlainString());
         obj.put("dailyPayroll", calculateDailyPayroll().getAmount().toPlainString());
         obj.put("dailyNetProfit", calculateDailyNetProfit().getAmount().toPlainString());
+        return obj;
+    }
 
+    public JSONObject toJsonObject() throws JSONException {
+        JSONObject obj = toOverviewJson();
         JSONArray empArr = new JSONArray();
         for (Employee e : employees.values()) {
             empArr.put(e.toJsonObject());
@@ -242,16 +281,33 @@ public final class OperatingCompany {
         obj.put("staffVersion", staffVersion);
         obj.put("staffReceipts", new JSONObject(staffReceipts));
         obj.put("policyHistory", new JSONArray(policyHistory.toString()));
+        obj.put("operationalReports", getOperationsReportsJson());
+        return obj;
+    }
+
+    public JSONArray getOperationsReportsJson() throws JSONException {
         JSONArray reports = new JSONArray();
         for (Map.Entry<Long, Money[]> entry : operationalReports.entrySet()) {
-            Money[] values = entry.getValue();
-            reports.put(new JSONObject().put("day", entry.getKey()).put("revenue", values[0].getAmount().toPlainString())
-                    .put("operatingCost", values[1].getAmount().toPlainString()).put("payrollPaid", values[2].getAmount().toPlainString())
-                    .put("payrollArrears", values[3].getAmount().toPlainString()).put("currency", "IDR")
-                    .put("netCashflow", values[0].subtract(values[1]).subtract(values[2]).getAmount().toPlainString()));
+            reports.put(operationsReportJson(entry.getKey(), entry.getValue()));
         }
-        obj.put("operationalReports", reports);
-        return obj;
+        return reports;
+    }
+
+    public JSONObject getLatestOperationsReportJson() throws JSONException {
+        Money[] values = operationalReports.get(lastOperationsDay);
+        return values == null ? null : operationsReportJson(lastOperationsDay, values);
+    }
+
+    public Money getOperationsCashflow(long day) {
+        Money[] values = operationalReports.get(day);
+        return values == null ? null : values[0].subtract(values[1]).subtract(values[2]);
+    }
+
+    private static JSONObject operationsReportJson(long day, Money[] values) throws JSONException {
+        return new JSONObject().put("day", day).put("revenue", values[0].getAmount().toPlainString())
+                .put("operatingCost", values[1].getAmount().toPlainString()).put("payrollPaid", values[2].getAmount().toPlainString())
+                .put("payrollArrears", values[3].getAmount().toPlainString()).put("currency", "IDR")
+                .put("netCashflow", values[0].subtract(values[1]).subtract(values[2]).getAmount().toPlainString());
     }
 
     public static OperatingCompany fromJsonObject(JSONObject obj) throws JSONException {
@@ -264,6 +320,7 @@ public final class OperatingCompany {
         comp.setWorkPolicy(obj.optInt("workHours", 8),
                 BenefitTier.valueOf(obj.optString("benefitTier", BenefitTier.STANDARD.name())));
         comp.morale = Math.max(0, Math.min(100, obj.optInt("morale", 75)));
+        comp.supplyChainCrisisActive = obj.optBoolean("supplyChainCrisisActive", false);
         comp.payrollArrears = new Money(new BigDecimal(obj.optString("payrollArrears", "0")), Currency.IDR);
         if (comp.payrollArrears.isNegative()) throw new IllegalArgumentException("Tunggakan gaji tidak boleh negatif");
         comp.lastOperationsDay = obj.optLong("lastOperationsDay", Long.MIN_VALUE);

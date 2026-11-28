@@ -19,6 +19,7 @@ public final class MultiAssetTradingService {
     private BigDecimal referenceFx;
     private long valuationAnchor = -1, valuationAt = -1;
     public MultiAssetTradingService(FundBuilderService products) { this.products = products; }
+    public FundBuilderService getProducts() { return products; }
     public void reset() { receipts.clear(); accrualAt.clear(); accrualRemainders.clear(); referenceStocks.clear(); referenceFx = null; valuationAnchor = -1; valuationAt = -1; }
     private Money price(String id) {
         BondInstrument bond = products.getBond(id);
@@ -128,13 +129,19 @@ public final class MultiAssetTradingService {
         return plan;
     }
     public void settleCoupon(Account owner, Account dealer, EconomyLedger ledger, long now) {
+        if (owner == null || dealer == null || ledger == null) return;
         List<CouponSettlement> plan = couponPlan(owner, dealer, now);
         Money total = Money.zero(Currency.IDR);
         for (CouponSettlement settlement : plan) total = total.add(settlement.due).add(settlement.principal);
-        if (dealer.getAvailableCash(Currency.IDR).isLessThan(total)) throw new IllegalStateException("Kupon/pelunasan tertunda: likuiditas penerbit kurang");
+        if (total.isZero()) return;
+        if (dealer.getAvailableCash(Currency.IDR).isLessThan(total)) {
+            // AU05: Kas penerbit belum cukup -> kewajiban pending dan retry saat kas mencukupi, jangan throw exception yang mem-pause jam dunia
+            return;
+        }
         applyCoupons(owner, dealer, ledger, plan, now);
     }
     private void applyCoupons(Account owner, Account dealer, EconomyLedger ledger, List<CouponSettlement> plan, long now) {
+        if (owner.isFrozen()) return; // Skip kupon ke akun yang dibekukan/sengketa (Bug #205)
         for (CouponSettlement settlement : plan) {
             BondInstrument bond = settlement.bond; Money due = settlement.due;
             String anchorKey = accrualKey(owner, bond);
@@ -171,6 +178,7 @@ public final class MultiAssetTradingService {
         BigDecimal fxRatio = rate.divide(referenceFx, 16, RoundingMode.HALF_UP);
         BigDecimal risk = basket.subtract(BigDecimal.ONE);
         for (CommodityInstrument gold : products.getAllCommodities()) {
+            if (!"COMM:GOLD".equals(gold.getId())) continue;
             BigDecimal value = new BigDecimal("1450000").multiply(fxRatio)
                     .multiply(BigDecimal.ONE.subtract(risk.multiply(new BigDecimal("0.25"))).max(new BigDecimal("0.2")));
             gold.updateSpotPrice(new Money(value.max(BigDecimal.ONE), Currency.IDR));
@@ -186,15 +194,12 @@ public final class MultiAssetTradingService {
                     .subtract(bond.getParValue().getAmount().multiply(shock).multiply(duration));
             bond.updatePrice(new Money(value.max(BigDecimal.ONE), Currency.IDR));
         }
-        for (Account account : accounts.values()) {
-            for (BondInstrument bond : products.getAllBonds()) {
-                Position held = account.getPosition(positionId(bond.getId()));
-                if (held != null) held.updateMarketPrice(bond.getCurrentCleanPrice().getAmount());
-            }
-            for (CommodityInstrument gold : products.getAllCommodities()) {
-                Position held = account.getPosition(positionId(gold.getId()));
-                if (held != null) held.updateMarketPrice(gold.getSpotPricePerUnit().getAmount());
-            }
+        Map<String, BigDecimal> marks = new HashMap<>();
+        for (BondInstrument bond : products.getAllBonds()) marks.put(positionId(bond.getId()), bond.getCurrentCleanPrice().getAmount());
+        for (CommodityInstrument gold : products.getAllCommodities()) marks.put(positionId(gold.getId()), gold.getSpotPricePerUnit().getAmount());
+        for (Account account : accounts.values()) for (var entry : account.getPositions().entrySet()) {
+            BigDecimal price = marks.get(entry.getKey());
+            if (price != null) entry.getValue().updateMarketPrice(price);
         }
         valuationAt = now;
     }

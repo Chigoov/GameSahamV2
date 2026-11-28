@@ -26,33 +26,245 @@ import java.util.Objects;
  */
 public final class TradingWebBridge {
     private final TradingFacade facade;
-    private MainActivity activity;
+    private final Runnable prepareCatalog;
+    private boolean catalogPrepared;
+    private volatile java.lang.ref.WeakReference<MainActivity> activityRef;
+    private static final java.util.concurrent.atomic.AtomicLong activeBridgeEpoch = new java.util.concurrent.atomic.AtomicLong(0);
+    private final long myEpoch;
+    private volatile String clockSyncResult = "{\"success\":true,\"status\":\"IDLE\"}";
+    private volatile boolean clockSyncPending;
+    private volatile boolean clockRequestedForeground = true;
+    private boolean clockSaveRequested;
+    private long lastClockSaveNanos;
+    private volatile boolean destroyed;
+
+    private MainActivity getActivity() {
+        return activityRef != null ? activityRef.get() : null;
+    }
+
+    private void debugClockStage(String stage) {
+        MainActivity act = getActivity();
+        if (act != null && (act.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.d("GameClockDiag", stage);
+        }
+    }
+
+    public boolean isClockSyncPending() { return clockSyncPending; }
+    private final java.util.concurrent.ExecutorService clockWorker = java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "world-clock-reconciliation");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    public synchronized void destroy() {
+        destroyed = true;
+        clockSyncPending = false;
+        clockWorker.shutdown();
+    }
+
+    @JavascriptInterface
+    public synchronized String beginClockSync(boolean foreground) {
+        if (destroyed) return "{\"success\":false,\"status\":\"FAILED\",\"message\":\"Bridge sudah ditutup\"}";
+        clockRequestedForeground = foreground;
+        clockSaveRequested |= !foreground;
+        if (clockSyncPending) return clockSyncResult;
+        clockSyncPending = true;
+        boolean reloadCommitted = facade.beginWorldReconciliation();
+        clockSyncResult = "{\"success\":true,\"status\":\"PENDING\"}";
+        clockWorker.execute(() -> {
+          boolean reload = reloadCommitted;
+          while (true) {
+            boolean targetForeground;
+            boolean saveRequested;
+            synchronized (TradingWebBridge.this) {
+                if (destroyed || myEpoch != activeBridgeEpoch.get()) {
+                    debugClockStage("aborted_superseded");
+                    break;
+                }
+                targetForeground = clockRequestedForeground;
+                saveRequested = clockSaveRequested;
+                clockSaveRequested = false;
+            }
+            String result;
+            boolean completed = false;
+            try {
+                if (destroyed || myEpoch != activeBridgeEpoch.get()) break;
+                debugClockStage("start");
+                if (!catalogPrepared) {
+                    prepareCatalog.run();
+                    catalogPrepared = true;
+                }
+                if (facade.hasPendingBackupRecoveryOffer()) throw new IllegalStateException("Progres membutuhkan pemulihan");
+                boolean resumed = reload || facade.getClock() == null;
+                if (resumed) {
+                    debugClockStage("startOrResume");
+                    if (!facade.startOrResume(targetForeground)) throw new IllegalStateException("Progres membutuhkan pemulihan");
+                    reload = false;
+                }
+                debugClockStage("lifecycle");
+                boolean lifecycleChanged = facade.getClock().isForeground() != targetForeground;
+                JSONObject committedResume = facade.onAppLifecycleChanged(targetForeground);
+                debugClockStage("syncClock");
+                if (!resumed && !lifecycleChanged) facade.syncClock();
+                long nanos = System.nanoTime();
+                // The background lifecycle already commits after advancing time. Failed commits still retry below.
+                boolean backgroundCommitted = lifecycleChanged && !targetForeground && !facade.areFinancialWritesBlocked();
+                boolean snapshotCommitted = resumed || committedResume != null || backgroundCommitted;
+                if (resumed || committedResume != null || backgroundCommitted) lastClockSaveNanos = nanos;
+                if (!backgroundCommitted && (saveRequested || (lifecycleChanged && committedResume == null) || !targetForeground || lastClockSaveNanos == 0
+                        || nanos - lastClockSaveNanos >= 30_000_000_000L)) {
+                    if (destroyed || myEpoch != activeBridgeEpoch.get()) {
+                        debugClockStage("save_aborted_superseded");
+                        break;
+                    }
+                    debugClockStage("save");
+                    facade.setWorldReconciliationStage("SAVING");
+                    facade.save();
+                    snapshotCommitted = true;
+                    lastClockSaveNanos = nanos;
+                    MainActivity act = getActivity();
+                    if (act != null) act.runOnUiThread(() -> act.notifySaveFailed(false));
+                }
+                debugClockStage("snapshot");
+                String snapJson = facade.getSnapshotJson();
+                result = "{\"success\":true,\"status\":\"COMPLETED\",\"snapshotCommitted\":" + snapshotCommitted + ",\"snapshot\":" + snapJson + "}";
+                debugClockStage("completed");
+                completed = true;
+            } catch (Throwable error) {
+                lastClockSaveNanos = 0;
+                try {
+                    result = new JSONObject().put("success", false).put("status", "FAILED")
+                            .put("message", error.getMessage() == null ? error.toString() : error.getMessage()).toString();
+                } catch (JSONException ignored) {
+                    result = "{\"success\":false,\"status\":\"FAILED\"}";
+                }
+                try {
+                    android.util.Log.e("GameClockDiag", "Clock sync error: " + error.getMessage(), error);
+                    debugClockStage("failed: " + error.getClass().getSimpleName());
+                    MainActivity act = getActivity();
+                    if (act != null) act.runOnUiThread(() -> act.notifySaveFailed(true));
+                } catch (RuntimeException unavailableDiagnostics) {
+                    // ponytail: diagnostics must not strand PENDING when the native logger is unavailable on a plain JVM.
+                }
+            }
+            synchronized (TradingWebBridge.this) {
+                if (completed && (targetForeground != clockRequestedForeground || clockSaveRequested)) continue;
+                clockSyncResult = result;
+                facade.setWorldReconciliationStage(completed ? "COMPLETED" : "FAILED");
+                facade.endWorldReconciliation(completed);
+                clockSyncPending = false;
+                return;
+            }
+          }
+        });
+        return "{\"success\":true,\"status\":\"PENDING\"}";
+    }
+
+    @JavascriptInterface
+    public String getClockSyncStatus() {
+        return clockSyncPending ? "{\"success\":true,\"status\":\"PENDING\",\"progress\":"
+                + facade.getWorldReconciliationProgress() + "}" : clockSyncResult;
+    }
 
     public TradingWebBridge(TradingFacade facade) {
         this(facade, null);
     }
 
     public TradingWebBridge(TradingFacade facade, MainActivity activity) {
+        this(facade, activity, () -> {});
+    }
+
+    TradingWebBridge(TradingFacade facade, MainActivity activity, Runnable prepareCatalog) {
         this.facade = Objects.requireNonNull(facade);
-        this.activity = activity;
+        this.prepareCatalog = Objects.requireNonNull(prepareCatalog);
+        synchronized (com.tradingglobal3d.core.storage.SaveManager.class) {
+            myEpoch = activeBridgeEpoch.incrementAndGet();
+        }
+        facade.getSaveManager().setWriteAuthority(() -> myEpoch == activeBridgeEpoch.get());
+        this.activityRef = activity != null ? new java.lang.ref.WeakReference<>(activity) : null;
     }
 
     public void attachActivity(MainActivity activity) {
-        this.activity = activity;
+        this.activityRef = activity != null ? new java.lang.ref.WeakReference<>(activity) : null;
+    }
+
+    public synchronized void detachActivity(MainActivity activity) {
+        if (getActivity() == activity) activityRef = null;
+    }
+
+    public synchronized void refreshNotificationCheckpoint() {
+        clockSaveRequested = true;
+        beginClockSync(clockRequestedForeground);
+    }
+
+    public TradingFacade getFacade() {
+        return facade;
     }
 
     @JavascriptInterface
     public String notifyIpoAlert(String title, String message) {
-        if (activity != null) {
-            activity.runOnUiThread(() -> activity.triggerIpoNotification(title, message));
-            return "{\"success\":true,\"method\":\"NATIVE_NOTIFICATION\"}";
-        }
-        return "{\"success\":true,\"method\":\"FALLBACK_INBOX_BANNER\"}";
+        return "{\"success\":false,\"message\":\"Notifikasi hanya dikirim dari kejadian game yang tersimpan\"}";
+    }
+
+    @JavascriptInterface public String getNotificationSettings() {
+        try {
+            MainActivity activity = getActivity();
+            return activity == null ? "{\"success\":true,\"supported\":false,\"enabled\":false}"
+                    : activity.notifications().settings().toString();
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface public String updateNotificationSettings(String json) {
+        try {
+            if (json == null || json.length() > 2048) throw new IllegalArgumentException("Pilihan notifikasi tidak sah");
+            MainActivity activity = getActivity();
+            if (activity == null) throw new IllegalStateException("Pengaturan ini tersedia pada Android");
+            String result = activity.notifications().update(new JSONObject(json)).toString();
+            refreshNotificationCheckpoint();
+            return result;
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface public String requestNotificationPermission() {
+        MainActivity activity = getActivity();
+        if (activity == null) return "{\"success\":false,\"supported\":false}";
+        activity.requestNotificationPermission();
+        return "{\"success\":true}";
+    }
+
+    @JavascriptInterface public String openNotificationPermissionSettings() {
+        MainActivity activity = getActivity();
+        if (activity == null) return "{\"success\":false,\"supported\":false}";
+        activity.openNotificationPermissionSettings();
+        return "{\"success\":true}";
+    }
+
+    @JavascriptInterface public String getNotificationHistory() {
+        try {
+            MainActivity activity = getActivity();
+            String run = facade.getRunId();
+            return new JSONObject().put("success", true).put("entries", activity == null ? new JSONArray() : activity.notifications().history(run)).toString();
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface public String consumeNotificationDestination() {
+        MainActivity activity = getActivity();
+        return activity != null && activity.consumeNotificationDestination() ? "notifications" : "";
     }
 
     @JavascriptInterface
     public String getPlatformInfo() {
-        return "{\"platform\":\"Android\",\"nativeHost\":true,\"version\":\"1.0.0-2d-portrait\"}";
+        MainActivity activity = getActivity();
+        return "{\"platform\":\"Android\",\"nativeHost\":true,\"nativeCalendar\":"
+                + (activity != null && activity.hasNativeCalendar()) + ",\"version\":\"1.0.0-2d-portrait\"}";
+    }
+
+    @JavascriptInterface
+    public String openNativeCalendar() {
+        MainActivity activity = getActivity();
+        if (activity == null || !activity.hasNativeCalendar()) return "{\"success\":false,\"message\":\"Pembanding native tidak aktif\"}";
+        activity.openNativeCalendar();
+        return "{\"success\":true}";
     }
 
     @JavascriptInterface
@@ -63,6 +275,13 @@ public final class TradingWebBridge {
             try { return new JSONObject().put("success", false).put("error", e.getMessage()).toString(); }
             catch (JSONException impossible) { return "{\"success\":false}"; }
         }
+    }
+
+    @JavascriptInterface
+    public String getSaveMetadata() {
+        try {
+            return facade.getSaveMetadata().toString();
+        } catch (Exception error) { return bridgeError(error); }
     }
 
     @JavascriptInterface
@@ -89,12 +308,71 @@ public final class TradingWebBridge {
                 obj.put("lotSize", inst.getLotSize());
                 obj.put("currentPrice", inst.getCurrentPrice().format());
                 obj.put("currentPriceRaw", inst.getCurrentPrice().getAmount().toPlainString());
+                obj.put("previousCloseRaw", inst.getPreviousClosePrice().getAmount().toPlainString());
+                obj.put("dailyChangeRaw", inst.getCurrentPrice().getAmount().subtract(inst.getPreviousClosePrice().getAmount()).toPlainString());
+                obj.put("sparkline", facade.getIntradaySparkline(inst));
+                obj.put("maxLeverage", facade.getStockLeverageLimit(inst.getId()));
+                obj.put("highPriceRaw", inst.getDayVolume() == 0 ? JSONObject.NULL : inst.getDayHigh().getAmount().toPlainString());
+                obj.put("lowPriceRaw", inst.getDayVolume() == 0 ? JSONObject.NULL : inst.getDayLow().getAmount().toPlainString());
+                obj.put("openPriceRaw", inst.getDayOpenPrice() == null ? JSONObject.NULL : inst.getDayOpenPrice().getAmount().toPlainString());
+                obj.put("volumeLots", BigDecimal.valueOf(inst.getDayVolume()).divide(BigDecimal.valueOf(inst.getLotSize())).toPlainString());
+                obj.put("dayValueRaw", inst.getDayTurnover() == null ? JSONObject.NULL : inst.getDayTurnover().toPlainString());
+                obj.put("avgPriceRaw", inst.getDayAveragePrice() == null ? JSONObject.NULL : inst.getDayAveragePrice().toPlainString());
+                obj.put("dailyCeilingRaw", inst.getDailyCeilingPrice() == null ? JSONObject.NULL : inst.getDailyCeilingPrice().getAmount().toPlainString());
+                obj.put("dailyFloorRaw", inst.getDailyFloorPrice() == null ? JSONObject.NULL : inst.getDailyFloorPrice().getAmount().toPlainString());
                 obj.put("dailyChangePercent", String.format(java.util.Locale.US, "%.2f", inst.getDailyChangePercent()));
                 obj.put("isActiveTrading", inst.isActiveTrading());
                 obj.put("isWatchlist", facade.getCatalog().isInWatchlist(inst.getId()));
+                int reqLevel = com.tradingglobal3d.core.facade.TradingFacade.getRequiredLevelForSector(inst.getSector(), inst.getExchange());
+                obj.put("requiredLevel", reqLevel);
+                obj.put("isSectorLocked", !facade.isSectorUnlocked(inst.getSector(), inst.getExchange()));
                 array.put(obj);
             }
             return array.toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
+    public String getLivePriceFeed() {
+        return getLivePriceFeed(null);
+    }
+
+    @JavascriptInterface
+    public String getLivePriceFeed(String targetId) {
+        try {
+            if (facade.getCatalog() == null) return "[]";
+            if (targetId != null && !targetId.trim().isEmpty() && !targetId.equalsIgnoreCase("ALL")) {
+                Instrument inst = facade.getCatalog().getById(targetId);
+                if (inst == null) inst = facade.getCatalog().getByExchangeAndTicker(com.tradingglobal3d.core.market.MarketExchange.IDX, targetId);
+                if (inst == null) inst = facade.getCatalog().getByExchangeAndTicker(com.tradingglobal3d.core.market.MarketExchange.US, targetId);
+                if (inst != null) {
+                    JSONObject o = new JSONObject();
+                    o.put("id", inst.getId());
+                    o.put("ticker", inst.getTicker());
+                    o.put("price", inst.getCurrentPrice().format());
+                    o.put("rawPrice", inst.getCurrentPrice().getAmount().toPlainString());
+                    o.put("dailyChangePercent", String.format(java.util.Locale.US, "%.2f", inst.getDailyChangePercent()));
+                    o.put("volumeLots", BigDecimal.valueOf(inst.getDayVolume()).divide(BigDecimal.valueOf(inst.getLotSize())));
+                    return o.toString();
+                }
+                return "{}";
+            }
+            // Format mikro kompak terkompresi (< 2 KB)
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (Instrument inst : facade.getCatalog().getActiveUniverse()) {
+                if (!inst.isTradable()) continue;
+                if (!first) sb.append(",");
+                first = false;
+                sb.append("[\"").append(inst.getTicker()).append("\",")
+                  .append(inst.getCurrentPrice().getAmount().toPlainString()).append(",")
+                  .append(String.format(java.util.Locale.US, "%.2f", inst.getDailyChangePercent())).append(",")
+                  .append(BigDecimal.valueOf(inst.getDayVolume()).divide(BigDecimal.valueOf(inst.getLotSize())).toPlainString()).append("]");
+            }
+            sb.append("]");
+            return sb.toString();
         } catch (Exception e) {
             return "[]";
         }
@@ -177,6 +455,27 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String getAdjacentOrderPrice(String instrumentId, String rawPrice, int direction) {
+        try {
+            Instrument instrument = facade.getCatalog().getById(instrumentId);
+            if (instrument == null || (direction != -1 && direction != 1)) throw new IllegalArgumentException("Instrumen/arah harga tidak valid");
+            if (rawPrice == null || rawPrice.length() > 64) throw new IllegalArgumentException("Harga tidak valid");
+            BigDecimal price = new BigDecimal(rawPrice);
+            if (price.signum() <= 0 || Math.abs((long) price.scale()) > 8 || price.precision() > 24) throw new IllegalArgumentException("Harga tidak valid");
+            BigDecimal step = BigDecimal.ONE.movePointLeft(instrument.getCurrency().getDecimalPlaces());
+            if (direction < 0 && price.compareTo(step) <= 0) throw new IllegalArgumentException("Harga perlu positif");
+            Money next = direction > 0 ? instrument.roundUpToIdxTick(price.add(step)) : instrument.roundDownToIdxTick(price.subtract(step));
+            if (instrument.getCurrency() == Currency.IDR && next.getAmount().compareTo(BigDecimal.valueOf(50)) < 0)
+                next = Money.of(50, Currency.IDR);
+            if (!next.isPositive()) throw new IllegalArgumentException("Harga perlu positif");
+            return new JSONObject().put("success", true).put("price", next.getAmount().toPlainString()).toString();
+        } catch (Exception error) {
+            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
+            catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
+    }
+
+    @JavascriptInterface
     public String getOrderBook(String instrumentId) {
         try {
             Instrument inst = facade.getCatalog().getById(instrumentId);
@@ -225,6 +524,230 @@ public final class TradingWebBridge {
             return root.toString();
         } catch (Exception e) {
             return "{}";
+        }
+    }
+
+    @JavascriptInterface
+    public String getMarketEvents() {
+        try {
+            return facade.getMarketEventsJson();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
+    public String getMarketBosses() {
+        try {
+            return facade.getMarketBossesJson().toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
+    public String startBossDuel(String bossId) {
+        try {
+            return facade.startBossDuel(bossId).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getTaxAuditStatus() {
+        try {
+            return facade.getTaxAuditStatus().toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String equipCosmetic(String type, String cosmeticId) {
+        try {
+            return facade.equipCosmetic(type, cosmeticId).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getResearchBoosters() {
+        try {
+            return facade.getResearchBoostersJson().toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
+    public String activateResearchBooster(String boosterId) {
+        try {
+            return facade.activateResearchBooster(boosterId).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String purchasePortfolioInsurance(int durationSessions) {
+        try {
+            return facade.purchasePortfolioInsurance(durationSessions).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getPortfolioInsuranceStatus() {
+        try {
+            return facade.getPortfolioInsuranceStatus().toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String previewTurnaroundBailout() {
+        try {
+            return facade.previewTurnaroundBailout().toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String executeTurnaroundBailout(String requestId) {
+        try {
+            return facade.executeTurnaroundBailout(requestId).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String createCustomMutualFund(String jsonReq) {
+        try {
+            JSONObject req = new JSONObject(jsonReq);
+            String name = req.getString("fundName");
+            double eq = req.getDouble("equityWeightPct");
+            double comm = req.getDouble("commodityWeightPct");
+            double crypto = req.getDouble("cryptoWeightPct");
+            double cash = req.getDouble("cashWeightPct");
+            BigDecimal aum = req.has("aum") ? new BigDecimal(req.getString("aum")) : null;
+            return facade.createCustomMutualFund(name, eq, comm, crypto, cash, aum).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getCustomMutualFunds() {
+        return facade.getCustomMutualFundsJson().toString();
+    }
+
+    @JavascriptInterface
+    public String getHoldingSubsidiaries() {
+        try {
+            return facade.getHoldingSubsidiariesJson().toString();
+        } catch (Exception e) {
+            return bridgeError(e);
+        }
+    }
+
+    @JavascriptInterface
+    public String getHoldingCompanies() {
+        try { return facade.getHoldingCompaniesJson().toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String createHoldingCompany(String jsonRequest) {
+        try {
+            JSONObject request = new JSONObject(jsonRequest);
+            return facade.createHoldingCompany(request.getString("holdingId"), request.getString("holdingName"),
+                    request.getJSONArray("subsidiaries")).toString();
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String transferHoldingCapital(String jsonRequest) {
+        try {
+            JSONObject request = new JSONObject(jsonRequest);
+            Money amount = new Money(new java.math.BigDecimal(request.getString("amount")), Currency.IDR);
+            return facade.transferHoldingCapital(request.getString("requestId"), request.getString("holdingId"),
+                    request.getString("fromCompanyId"), request.getString("toCompanyId"), amount,
+                    request.getString("transferType")).toString();
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String getTechTree() {
+        try {
+            return facade.getTechTreeJson().toString();
+        } catch (Exception e) {
+            return bridgeError(e);
+        }
+    }
+
+    @JavascriptInterface
+    public String getAlgorithmicMarketSignal(String instrumentId) {
+        try { return facade.getAlgorithmicMarketSignal(instrumentId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String upgradeTechNode(String nodeId) {
+        try {
+            return facade.upgradeTechNode(nodeId).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getHeadhuntingCandidates() {
+        try {
+            return facade.getHeadhuntingCandidatesJson().toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
+    public String poachStaffCandidate(String candidateId) {
+        try {
+            return facade.poachStaffCandidate(candidateId).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getDailyStreak() {
+        try {
+            return facade.getDailyStreakJson().toString();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    @JavascriptInterface
+    public String getSectorDominance() {
+        try {
+            return facade.getSectorDominanceJson().toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
+    public String triggerMarketShockEvent(String eventType) {
+        try {
+            return facade.triggerMarketShockEvent(eventType).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
         }
     }
 
@@ -288,6 +811,12 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String getIssuerOwnership(String instrumentId) {
+        try { return facade.getIssuerOwnership(instrumentId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
     public String getIssuerFundamentals(String instrumentId) {
         try {
             return facade.getIssuerFundamentals(instrumentId).toString();
@@ -336,8 +865,22 @@ public final class TradingWebBridge {
         }
     }
 
+    public static long parseExactPositiveLong(Object raw, String fieldName) {
+        if (raw == null) throw new IllegalArgumentException(fieldName + " wajib diisi");
+        try {
+            BigDecimal bd = new BigDecimal(raw.toString().trim());
+            long val = bd.longValueExact();
+            if (val <= 0) throw new IllegalArgumentException(fieldName + " harus berupa bilangan bulat positif");
+            return val;
+        } catch (ArithmeticException | NumberFormatException e) {
+            throw new IllegalArgumentException(fieldName + " harus berupa bilangan bulat (bukan pecahan): " + raw);
+        }
+    }
+
     private Order parseOrder(String json) throws JSONException {
         JSONObject obj = new JSONObject(json);
+        String requestId = obj.getString("requestId");
+        if (requestId.startsWith("MARGIN-LIQ-")) throw new IllegalArgumentException("ID order dicadangkan untuk likuidasi sistem");
         String accountId = obj.optString("accountId", facade.getPersonalAccount().getId());
         requirePlayerAccount(accountId);
         Instrument instrument = facade.getCatalog().getById(obj.getString("instrumentId"));
@@ -346,8 +889,9 @@ public final class TradingWebBridge {
         Money limit = type == OrderType.LIMIT ? new Money(new BigDecimal(obj.getString("limitPrice")), instrument.getCurrency()) : null;
         Money trigger = type == OrderType.STOP_LOSS || type == OrderType.TAKE_PROFIT
                 ? new Money(new BigDecimal(obj.getString("triggerPrice")), instrument.getCurrency()) : null;
-        return new Order("ORD-" + java.util.UUID.randomUUID(), obj.getString("requestId"), accountId, instrument.getId(),
-                OrderSide.valueOf(obj.getString("side")), type, limit, trigger, obj.getLong("quantity"), facade.getClock().getGameTimestamp(), null);
+        long qty = parseExactPositiveLong(obj.get("quantity"), "Jumlah lembar (quantity)");
+        return new Order("ORD-" + java.util.UUID.randomUUID(), requestId, accountId, instrument.getId(),
+                OrderSide.valueOf(obj.getString("side")), type, limit, trigger, qty, facade.getClock().getGameTimestamp(), null);
     }
 
     private Account requirePlayerAccount(String id) {
@@ -361,7 +905,13 @@ public final class TradingWebBridge {
 
     @JavascriptInterface
     public String previewOrder(String json) {
-        try { return facade.previewOrder(parseOrder(json)).toString(); }
+        try {
+            Order order = parseOrder(json);
+            JSONObject request = new JSONObject(json);
+            return (request.has("leverageMultiplier")
+                    ? facade.previewLeveragedBuy(order, Math.toIntExact(parseExactPositiveLong(request.get("leverageMultiplier"), "Leverage")))
+                    : facade.previewOrder(order)).toString();
+        }
         catch (Exception error) {
             try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
             catch (JSONException impossible) { return "{\"success\":false}"; }
@@ -369,12 +919,38 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String getOrderCapacity(String accountId, String instrumentId, String side, String type, String price) {
+        try {
+            requirePlayerAccount(accountId);
+            return facade.getOrderCapacity(accountId, instrumentId, side, type, price).toString();
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String getLeveragedOrderCapacity(String accountId, String instrumentId, int multiplier) {
+        try {
+            requirePlayerAccount(accountId);
+            return facade.getOrderCapacity(accountId, instrumentId, "BUY", "MARKET", "", multiplier).toString();
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
     public String submitOrder(String jsonOrderStr) {
         try {
             Order order = parseOrder(jsonOrderStr);
 
-            MatchingEngine.OrderResult res = facade.submitOrder(order);
-            JSONObject result = new JSONObject();
+            JSONObject request = new JSONObject(jsonOrderStr);
+            MatchingEngine.OrderResult res;
+            if (request.has("leverageMultiplier")) {
+                int multiplier = Math.toIntExact(parseExactPositiveLong(request.get("leverageMultiplier"), "Leverage"));
+                Currency currency = facade.getCatalog().getById(order.getInstrumentId()).getCurrency();
+                BigDecimal amount = new BigDecimal(request.getString("marginPrincipalRaw"));
+                Money principal = new Money(amount, currency);
+                if (!principal.isPositive() || amount.compareTo(principal.getAmount()) != 0)
+                    throw new IllegalArgumentException("Pokok pinjaman tidak valid");
+                res = facade.confirmLeveragedBuy(order, multiplier, principal);
+            } else res = facade.submitPlayerOrder(order);
+            JSONObject result = new JSONObject(getOrderStatus(res.order.getRequestId()));
             result.put("success", res.isSuccess);
             result.put("message", res.message);
             result.put("orderId", res.order.getId());
@@ -382,9 +958,7 @@ public final class TradingWebBridge {
             result.put("filledQuantity", res.order.getFilledQuantity());
             result.put("remainingQuantity", res.order.getRemainingQuantity());
             return result.toString();
-        } catch (Exception e) {
-            return "{\"success\":false,\"message\":\"" + e.getMessage() + "\"}";
-        }
+        } catch (Exception e) { return bridgeError(e); }
     }
 
     private String fxCommand(String json, boolean confirm) {
@@ -476,9 +1050,28 @@ public final class TradingWebBridge {
                 default: statusLabel = health.getStatus().name();
             }
             result.put("statusLabel", statusLabel);
+            long marginDeadline = facade.getRiskService().getMarginCallDeadline(personal.getId());
+            result.put("marginCallDeadlineRealAt", marginDeadline);
+            result.put("marginCallRemainingRealMs", facade.getMarginCallRemainingRealMs());
+            result.put("marginCallGraceRealMinutes", 120);
             result.put("valuationRateUsdIdr", facade.getFxService().getMidRate().toPlainString());
             result.put("availableCashIdr", personal.getAvailableCash(Currency.IDR).format());
             result.put("availableCashUsd", personal.getAvailableCash(Currency.USD).format());
+
+            JSONArray shorts = new JSONArray();
+            JSONArray savedShorts = facade.getRiskService().exportState().getJSONArray("shorts");
+            for (int i = 0; i < savedShorts.length(); i++) {
+                JSONObject saved = savedShorts.getJSONObject(i);
+                if (!personal.getId().equals(saved.getString("accountId"))) continue;
+                com.tradingglobal3d.core.risk.ShortPosition position = facade.getRiskService().getShortPosition(personal.getId(), saved.getString("ticker"));
+                Instrument instrument = facade.getCatalog().getById(position.getExchange() + ":" + position.getTicker());
+                shorts.put(new JSONObject().put("ticker", position.getTicker()).put("exchange", position.getExchange())
+                        .put("shares", position.getBorrowedShares()).put("collateral", position.getCollateralLocked().format())
+                        .put("liability", position.calculateLiability(instrument.getCurrentPrice().getAmount()).format())
+                        .put("unrealizedPnl", position.calculateUnrealizedPnL(instrument.getCurrentPrice().getAmount()).format())
+                        .put("dailyBorrowFee", position.calculateDailyBorrowFee(instrument.getCurrentPrice().getAmount()).format()));
+            }
+            result.put("shortPositions", shorts);
 
             JSONArray logs = new JSONArray();
             List<com.tradingglobal3d.core.risk.ComplianceAuditLog> allLogs = facade.getRiskService().getAuditLogs();
@@ -598,6 +1191,12 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String getCompanyOperationsReports(String companyId) {
+        try { return facade.getCompanyOperationsReports(companyId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
     public String foundCompany(String jsonRequest) {
         try {
             JSONObject req = new JSONObject(jsonRequest);
@@ -662,7 +1261,8 @@ public final class TradingWebBridge {
     public String multiAssetOrder(String jsonRequest) {
         try {
             JSONObject r = new JSONObject(jsonRequest);
-            return facade.multiAssetOrder(r.optString("requestId", null), r.getString("instrumentId"), r.getBoolean("buy"), r.getLong("quantity"), r.optString("quoteVersion", null)).toString();
+            long quantity = parseExactPositiveLong(r.get("quantity"), "Jumlah unit multi-aset");
+            return facade.multiAssetOrder(r.optString("requestId", null), r.getString("instrumentId"), r.getBoolean("buy"), quantity, r.optString("quoteVersion", null)).toString();
         } catch (Exception error) { return bridgeError(error); }
     }
 
@@ -706,7 +1306,13 @@ public final class TradingWebBridge {
     public String transactCollection(String jsonRequest) {
         try {
             JSONObject req = new JSONObject(jsonRequest);
-            return facade.transactCollection(req.getString("requestId"), req.getString("itemId"), req.getBoolean("buy")).toString();
+            java.math.BigDecimal expectedPrice = null;
+            if (req.has("expectedPrice") && !req.isNull("expectedPrice")) {
+                expectedPrice = new java.math.BigDecimal(req.get("expectedPrice").toString());
+            } else if (req.has("price") && !req.isNull("price")) {
+                expectedPrice = new java.math.BigDecimal(req.get("price").toString());
+            }
+            return facade.transactCollection(req.getString("requestId"), req.getString("itemId"), req.getBoolean("buy"), expectedPrice).toString();
         } catch (Exception error) { return bridgeError(error); }
     }
 
@@ -1018,10 +1624,103 @@ public final class TradingWebBridge {
             String textSize = prefs != null ? prefs.optString("textSize", "100%") : "100%";
             boolean hc = prefs != null && prefs.optBoolean("highContrast", false);
             boolean rm = prefs != null && prefs.optBoolean("reducedMotion", false);
-            return facade.updatePlayerProfile(name, textSize, hc, rm).toString();
+            String theme = prefs != null ? prefs.optString("theme", null) : null;
+            Boolean offlineProgress = (prefs != null && prefs.has("offlineProgressEnabled"))
+                    ? prefs.getBoolean("offlineProgressEnabled") : null;
+            return facade.updatePlayerProfile(name, textSize, hc, rm, theme, offlineProgress).toString();
         } catch (Exception error) {
             try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
             catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
+    }
+
+    @JavascriptInterface
+    public String getAbsenceReport() {
+        try {
+            JSONObject report = facade.getLastOfflineCatchupReport();
+            if (report != null) return report.toString();
+            return new JSONObject().put("hasReport", false).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String dismissAbsenceReport() {
+        try {
+            facade.dismissOfflineCatchupReport();
+            return new JSONObject().put("success", true).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String skipToNextMarketSession() {
+        try {
+            return facade.skipToNextMarketSession().toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getMacroAndSynthesisState() {
+        try {
+            JSONObject json = new JSONObject();
+            json.put("macroIndex", facade.getMacroIndex());
+            json.put("macroLabel", facade.getMacroLabel());
+            json.put("depositRateAnnual", facade.getEffectiveDepositRate());
+            json.put("loanRateAnnual", facade.getEffectiveLoanRate());
+            json.put("sectorPieMultiplier", facade.getSectorPieMultiplier());
+            json.put("ipoGainMultiplier", facade.getIpoGainMultiplier());
+            return json.toString();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    @JavascriptInterface
+    public String getFundamentalRadar() {
+        try {
+            boolean hasPro = facade.getResearchService().hasAccess(com.tradingglobal3d.core.research.TerminalTier.PRO, facade.getClock().getGameTimestamp());
+            JSONArray list = new JSONArray();
+            int totalUndervalued = 0;
+            int totalEligible = 0;
+            if (facade.getCatalog() != null) {
+                for (com.tradingglobal3d.core.market.Instrument inst : facade.getCatalog().getAllInstruments()) {
+                    if (!inst.isTradable() || !facade.isSectorUnlocked(inst.getSector(), inst.getExchange())) continue;
+                    totalEligible++;
+                    double gapRate = facade.getResearchService().calculateGapRate(inst);
+                    String signal = facade.getResearchService().getFundamentalSignal(gapRate);
+                    if (!(gapRate > 0)) continue;
+                    totalUndervalued++;
+
+                    // Jika pemain belum berlangganan PRO di menu Riset, berikan 2 saham teaser
+                    if (!hasPro && list.length() >= 2) continue;
+
+                    JSONObject item = new JSONObject();
+                    item.put("id", inst.getId());
+                    item.put("ticker", inst.getTicker());
+                    item.put("name", inst.getName());
+                    item.put("currentPrice", inst.getCurrentPrice().format());
+                    item.put("currentPriceRaw", inst.getCurrentPrice().getAmount().toPlainString());
+                    item.put("intrinsicValue", inst.getIntrinsicValue() != null ? inst.getIntrinsicValue().toPlainString() : inst.getCurrentPrice().getAmount().toPlainString());
+                    item.put("gapRatePercent", String.format(java.util.Locale.US, "%.1f", gapRate));
+                    item.put("signal", signal);
+                    item.put("lockedFloatRatio", inst.getLockedFloatRatio());
+                    list.put(item);
+                }
+            }
+            return new JSONObject()
+                    .put("success", true)
+                    .put("hasProAccess", hasPro)
+                    .put("totalUndervalued", totalUndervalued)
+                    .put("totalEligible", totalEligible)
+                    .put("items", list)
+                    .toString();
+        } catch (Exception e) {
+            return "{\"success\":false,\"message\":\"" + e.getMessage() + "\"}";
         }
     }
 
@@ -1064,7 +1763,7 @@ public final class TradingWebBridge {
         try {
             JSONObject req = new JSONObject(jsonRequest);
             String ticker = req.getString("ticker");
-            long shares = req.getLong("shares");
+            long shares = parseExactPositiveLong(req.get("shares"), "Jumlah lembar short");
             com.tradingglobal3d.core.risk.ShortPosition sp = facade.openShortPosition(ticker, shares);
             return new JSONObject().put("success", true)
                     .put("ticker", sp.getTicker())
@@ -1082,7 +1781,7 @@ public final class TradingWebBridge {
         try {
             JSONObject req = new JSONObject(jsonRequest);
             String ticker = req.getString("ticker");
-            long shares = req.getLong("shares");
+            long shares = parseExactPositiveLong(req.get("shares"), "Jumlah lembar short");
             facade.closeShortPosition(ticker, shares);
             return new JSONObject().put("success", true)
                     .put("ticker", ticker)
@@ -1112,11 +1811,50 @@ public final class TradingWebBridge {
                         .put("offeringPriceRaw", ipo.getOfferingPrice().getAmount().toPlainString())
                         .put("lotSize", ipo.getLotSize())
                         .put("sharesOffered", ipo.getSharesOffered())
+                        .put("bookbuildingDate", ipo.getOfferingStartDate().minusDays(1).toString())
+                        .put("offeringStartDate", ipo.getOfferingStartDate().toString())
+                        .put("offeringEndDate", ipo.getOfferingEndDate().toString())
+                        .put("allotmentDate", ipo.getAllotmentDate().toString())
                         .put("listingDate", ipo.getListingDate().toString())
-                        .put("isAllotted", ipo.isAllotted()));
+                        .put("isAllotted", ipo.isAllotted())
+                        .put("distributionDate", ipo.getDistributionDate().toString())
+                        .put("isDistributed", ipo.isDistributed())
+                        .put("isListed", ipo.isDistributed() && !ipo.getListingDate().isAfter(facade.getClock().getCurrentDate()))
+                        .put("isWatched", facade.getCorporateService().isIpoWatched(ipo.getId()))
+                        .put("canSubscribe", !ipo.isAllotted() && ipo.isOfferingPeriod(facade.getClock().getCurrentDate()))
+                        .put("isUpcoming", facade.getClock().getCurrentDate().isBefore(ipo.getOfferingStartDate())));
             }
             return result.toString();
         } catch (Exception error) { return "[]"; }
+    }
+
+    @JavascriptInterface
+    public String getCalendarAgenda() {
+        try {
+            synchronized (facade) {
+                if (clockSyncPending || facade.getClock() == null || "FAILED".equals(new JSONObject(clockSyncResult).optString("status")))
+                    throw new IllegalStateException("Kalender menunggu penyelarasan");
+                return com.tradingglobal3d.core.research.CalendarAgenda.create(facade.getGameTimestamp(), facade.getRunId(),
+                        facade.getGameMode() == com.tradingglobal3d.core.model.GameMode.HISTORICAL_REPLAY
+                                ? java.util.List.of() : facade.getCorporateService().getIpoOfferings(),
+                        facade.getCalendar(), facade.getActiveTimeDeposits()).toString();
+            }
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    /** Runs after queued clock work; callers must deliver the result on their own UI thread. */
+    public void loadCalendarAgenda(java.util.function.Consumer<String> receiver) {
+        clockWorker.execute(() -> {
+            if (clockSyncPending) { loadCalendarAgenda(receiver); return; }
+            receiver.accept(getCalendarAgenda());
+        });
+    }
+
+    @JavascriptInterface
+    public String toggleIpoWatch(String ipoId) {
+        try {
+            return new JSONObject().put("success", true).put("isWatched", facade.toggleIpoWatch(ipoId)).toString();
+        } catch (Exception error) { return bridgeError(error); }
     }
 
     @JavascriptInterface
@@ -1124,8 +1862,7 @@ public final class TradingWebBridge {
         try {
             JSONObject req = new JSONObject(jsonRequest);
             String ipoId = req.getString("ipoId");
-            long lots = req.getLong("lots");
-            if (lots <= 0) return new JSONObject().put("success", false).put("message", "Jumlah lot harus positif").toString();
+            long lots = parseExactPositiveLong(req.get("lots"), "Jumlah lot pemesanan e-IPO");
             com.tradingglobal3d.core.corporate.IpoSubscription sub = facade.orderIpo(ipoId, lots, req.getString("requestId"));
             return new JSONObject().put("success", true)
                     .put("subscriptionId", sub.getId())
@@ -1137,6 +1874,64 @@ public final class TradingWebBridge {
         } catch (Exception error) {
             try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
             catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
+    }
+
+    @JavascriptInterface
+    public String cancelIpoSubscription(String subscriptionId) {
+        try {
+            boolean ok = facade.cancelIpoSubscription(subscriptionId);
+            return new JSONObject().put("success", ok)
+                    .put("message", ok ? "Pemesanan IPO berhasil dibatalkan dan dana tertahan telah dilepaskan" : "Gagal membatalkan pemesanan IPO").toString();
+        } catch (Exception error) {
+            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
+            catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
+    }
+
+    @JavascriptInterface
+    public String getMyIpoSubscriptions() {
+        try {
+            return facade.getMyIpoSubscriptions().toString();
+        } catch (Exception error) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
+    public String getNpcProfile(String npcId) {
+        try {
+            return facade.getNpcProfile(npcId).toString();
+        } catch (Exception error) {
+            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
+            catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
+    }
+
+    @JavascriptInterface
+    public String getLargeNpcTransactions() {
+        try {
+            if (!facade.getResearchService().hasAccess(com.tradingglobal3d.core.research.TerminalTier.PRO, facade.getClock().getGameTimestamp())) {
+                return new JSONObject().put("success", false)
+                        .put("message", "Memerlukan paket Pro Trader Terminal atau Whale Taipan").toString();
+            }
+            JSONArray arr = new JSONArray();
+            for (com.tradingglobal3d.core.economy.LedgerEntry entry : facade.getLedger().getEntries()) {
+                if (!com.tradingglobal3d.core.economy.EconomyLedger.isLargeNpcTrade(entry)) continue;
+                Account acc = facade.getAccount(entry.getAccountId());
+                if (acc != null && acc.getType() == com.tradingglobal3d.core.model.AccountType.FIRM) {
+                    arr.put(new JSONObject()
+                            .put("id", entry.getId())
+                            .put("accountName", acc.getName())
+                            .put("type", entry.getType().name())
+                            .put("amount", entry.getAmount().format())
+                            .put("description", entry.getDescription())
+                            .put("timestamp", entry.getTimestamp()));
+                }
+            }
+            return new JSONObject().put("success", true).put("transactions", arr).toString();
+        } catch (Exception error) {
+            return "{\"success\":false,\"message\":\"" + error.getMessage() + "\"}";
         }
     }
 
@@ -1244,7 +2039,7 @@ public final class TradingWebBridge {
                         .put("quantity", holding == null ? 0 : holding.getQuantity()).put("positionId", "COMM:" + c.getCode())
                         .put("marketValue", holding == null ? Money.zero(c.getCurrency()).format() : holding.getMarketValue().format())
                         .put("status", "Tersedia")
-                        .put("note", "Unit emas game; fee 0,1%, risiko harga; tanpa leverage"));
+                        .put("note", "Unit " + c.getName() + " dalam game; fee 0,1%, risiko harga; tanpa leverage"));
             }
             result.put("bonds", bonds);
             result.put("commodities", comms);
@@ -1350,7 +2145,7 @@ public final class TradingWebBridge {
             result.put("tierTitle", tier.getTitle());
             result.put("expiresAt", rs.getSubscriptionExpiresAt());
 
-            JSONArray news = rs.getNewsFeed(facade.getGameTimestamp());
+            JSONArray news = new JSONArray(facade.getNewsFeedJson());
             result.put("news", news);
 
             JSONArray analysts = new JSONArray();
@@ -1400,7 +2195,9 @@ public final class TradingWebBridge {
                         .put("feeUsd", t.getMonthlyFeeUsd().format())
                         .put("feeUsdRaw", t.getMonthlyFeeUsd().getAmount().toPlainString())
                         .put("features", t.getFeatures())
-                        .put("isCurrent", t == current));
+                        .put("isCurrent", t == current)
+                        .put("autoRenewal", rs.isAutoRenewalEnabled())
+                        .put("expiresAt", rs.getSubscriptionExpiresAt()));
             }
             return tiers.toString();
         } catch (Exception error) { return "[]"; }
@@ -1427,6 +2224,67 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String cancelTerminalAutoRenewal() {
+        try {
+            boolean ok = facade.cancelTerminalAutoRenewal();
+            return new JSONObject().put("success", ok)
+                    .put("message", ok ? "Perpanjangan otomatis berhasil dinonaktifkan. Akses paket tetap aktif hingga masa berlaku berakhir." : "Perpanjangan otomatis tidak aktif.")
+                    .toString();
+        } catch (Exception error) {
+            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
+            catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
+    }
+
+    @JavascriptInterface
+    public String resumeTerminalAutoRenewal() {
+        try {
+            boolean ok = facade.resumeTerminalAutoRenewal();
+            return new JSONObject().put("success", ok)
+                    .put("message", ok ? "Perpanjangan otomatis aktif." : "Masa aktif paket sudah berakhir.").toString();
+        } catch (Exception error) {
+            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
+            catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
+    }
+
+    @JavascriptInterface
+    public String getPendingBackupRecoveryOffer() {
+        try {
+            if (!facade.hasPendingBackupRecoveryOffer()) {
+                return new JSONObject().put("offerAvailable", false).toString();
+            }
+            JSONObject offer = facade.getPendingBackupRecoveryOffer();
+            return new JSONObject().put("offerAvailable", true).put("offer", offer).toString();
+        } catch (Exception e) {
+            return "{\"offerAvailable\":false}";
+        }
+    }
+
+    @JavascriptInterface
+    public String confirmBackupRecovery() {
+        try {
+            facade.confirmBackupRecovery();
+            return "{\"success\":true,\"message\":\"Cadangan berhasil dipulihkan\"}";
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String rejectBackupRecovery() {
+        facade.rejectBackupRecovery();
+        return "{\"success\":true,\"message\":\"Pemulihan cadangan ditolak; data utama tidak ditimpa\"}";
+    }
+
+    @JavascriptInterface
+    public String getNewsPriceTargets() {
+        try {
+            return facade.getNewsPriceTargetsJson().toString();
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    @JavascriptInterface
     public String getSessionReports() {
         try {
             JSONArray result = new JSONArray();
@@ -1445,11 +2303,7 @@ public final class TradingWebBridge {
 
     @JavascriptInterface
     public String closeDay(String requestId) {
-        try { return facade.closeDay(requestId).toString(); }
-        catch (Exception error) {
-            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
-            catch (JSONException impossible) { return "{\"success\":false}"; }
-        }
+        return "{\"success\":false,\"message\":\"Pergantian hari berjalan otomatis\"}";
     }
 
     @JavascriptInterface
@@ -1457,6 +2311,11 @@ public final class TradingWebBridge {
         try {
             Account account = requirePlayerAccount(accountId);
             if (account == null) return new JSONObject().put("success", false).put("message", "Akun tidak ditemukan").toString();
+            account = account.copy();
+            for (Position position : account.getPositions().values()) {
+                Instrument instrument = facade.getCatalog().getById(position.getExchange() + ":" + position.getTicker());
+                if (instrument != null) position.updateMarketPrice(instrument.getCurrentPrice().getAmount());
+            }
             JSONObject result = new JSONObject().put("success", true).put("accountId", account.getId())
                     .put("accountName", account.getName()).put("accountType", account.getType().name());
             BigDecimal rate = facade.getFxService().getMidRate();
@@ -1466,35 +2325,84 @@ public final class TradingWebBridge {
                     new Money(account.getTotalCash(Currency.USD).getAmount().multiply(rate), Currency.IDR));
             result.put("netWorth", equity.format()).put("grossAssets", assets.format())
                     .put("liabilities", assets.subtract(equity).format()).put("cashValueIdr", cashValue.format())
-                    .put("positionsValueIdr", assets.subtract(cashValue).format())
-                    .put("positionsSharePercent", assets.isZero() ? "0" : assets.subtract(cashValue).getAmount()
-                            .multiply(BigDecimal.valueOf(100)).divide(assets.getAmount(), 2, java.math.RoundingMode.HALF_UP).toPlainString());
-            JSONObject cash = new JSONObject();
+                    .put("positionsValueIdr", assets.subtract(cashValue).format());
+            result.put("positionsSharePercent", assets.isZero() ? "0" : assets.subtract(cashValue).getAmount()
+                                    .multiply(BigDecimal.valueOf(100)).divide(assets.getAmount(), 2, java.math.RoundingMode.HALF_UP).toPlainString());
+                    Money totalUnrealized = Money.zero(Currency.IDR);
+                    Money totalRealized = Money.zero(Currency.IDR);
+                    for (Position p : account.getPositions().values()) {
+                        BigDecimal fx = p.getCurrency() == Currency.USD ? rate : BigDecimal.ONE;
+                        totalUnrealized = totalUnrealized.add(new Money(p.getUnrealizedPnL().getAmount().multiply(fx), Currency.IDR));
+                        if (p.getRealizedPnL() != null) {
+                            totalRealized = totalRealized.add(new Money(p.getRealizedPnL().getAmount().multiply(fx), Currency.IDR));
+                        }
+                    }
+                    result.put("totalUnrealizedPnL", totalUnrealized.format());
+                    result.put("totalRealizedPnL", totalRealized.format());
+                    JSONObject cash = new JSONObject();
             for (Currency c : Currency.values()) cash.put(c.name(), new JSONObject()
                     .put("total", account.getTotalCash(c).format()).put("available", account.getAvailableCash(c).format())
                     .put("reserved", account.getReservedCash(c).format()));
             result.put("cash", cash);
             JSONArray positions = new JSONArray();
-            for (Position p : account.getPositions().values()) positions.put(new JSONObject()
-                    .put("instrumentId", p.getExchange() + ":" + p.getTicker()).put("quantity", p.getQuantity())
-                    .put("currency", p.getCurrency().name()).put("averageCost", p.getAverageCost().toPlainString())
-                    .put("currentPrice", p.getCurrentPrice().toPlainString()).put("marketValue", p.getMarketValue().format())
-                    .put("unrealizedPnL", p.getUnrealizedPnL().format())
-                    .put("realizedPnLGross", p.getRealizedPnL() == null ? JSONObject.NULL : p.getRealizedPnL().format()));
+            for (Position p : account.getPositions().values()) {
+                Instrument inst = facade.getCatalog() != null ? facade.getCatalog().getById(p.getExchange() + ":" + p.getTicker()) : null;
+                long lotSize = inst != null ? inst.getLotSize() : ("US".equalsIgnoreCase(p.getExchange()) ? 1 : 100);
+                String name = inst != null ? inst.getName() : p.getTicker();
+                if (inst == null && facade.getMultiAssetTrading() != null) {
+                    com.tradingglobal3d.core.multiasset.BondInstrument bond = facade.getMultiAssetTrading().getProducts().getBond("BOND:" + p.getTicker());
+                    if (bond != null) name = bond.getName();
+                    else {
+                        com.tradingglobal3d.core.multiasset.CommodityInstrument comm = facade.getMultiAssetTrading().getProducts().getCommodity("COMM:" + p.getTicker());
+                        if (comm != null) name = comm.getName();
+                    }
+                }
+                BigDecimal cost = p.getAverageCost();
+                BigDecimal current = p.getCurrentPrice();
+                BigDecimal pnlRaw = p.getUnrealizedPnL().getAmount();
+                double pnlPct = cost.compareTo(BigDecimal.ZERO) > 0
+                        ? current.subtract(cost).divide(cost, 4, java.math.RoundingMode.HALF_UP).multiply(BigDecimal.valueOf(100)).doubleValue()
+                        : 0.0;
+                String instrumentId = p.getExchange() + ":" + p.getTicker();
+                long committedShares = inst != null ? facade.getCommittedShares(account.getId(), instrumentId) : 0L;
+                long reservedShares = Math.min(Math.max(0, p.getQuantity()), committedShares);
+                positions.put(new JSONObject()
+                        .put("instrumentId", p.getExchange() + ":" + p.getTicker())
+                        .put("ticker", p.getTicker())
+                        .put("name", name)
+                        .put("exchange", p.getExchange())
+                        .put("quantity", p.getQuantity())
+                        .put("lotSize", lotSize)
+                        .put("lots", lotSize > 0 ? p.getQuantity() / lotSize : 0)
+                        .put("reservedShares", reservedShares)
+                        .put("availableShares", Math.max(0, p.getQuantity() - reservedShares))
+                        .put("currency", p.getCurrency().name())
+                        .put("averageCost", p.getAverageCost().toPlainString())
+                        .put("currentPrice", p.getCurrentPrice().toPlainString())
+                        .put("marketValue", p.getMarketValue().format())
+                        .put("unrealizedPnL", p.getUnrealizedPnL().format())
+                        .put("unrealizedPnLRaw", pnlRaw.toPlainString())
+                        .put("unrealizedPnLPercent", String.format(java.util.Locale.US, "%.2f", pnlPct))
+                        .put("realizedPnLGross", p.getRealizedPnL() == null ? JSONObject.NULL : p.getRealizedPnL().format()));
+            }
             return result.put("positions", positions).put("valuationRateUsdIdr", facade.getFxService().getMidRate().toPlainString())
                     .put("timestamp", System.currentTimeMillis()).toString();
-        } catch (Exception error) { return "{\"success\":false}"; }
+        } catch (Exception error) {
+            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
+            catch (JSONException impossible) { return "{\"success\":false}"; }
+        }
     }
 
     @JavascriptInterface
     public String getLedger(String accountId) {
         try {
-            requirePlayerAccount(accountId);
+            Account account = requirePlayerAccount(accountId);
             JSONArray result = new JSONArray();
             for (com.tradingglobal3d.core.economy.LedgerEntry entry : facade.getLedger().getEntriesForAccount(accountId)) {
-                result.put(new JSONObject().put("accountId", entry.getAccountId()).put("id", entry.getId())
+                result.put(new JSONObject().put("accountId", entry.getAccountId()).put("accountName", account.getName()).put("id", entry.getId())
                         .put("requestId", entry.getRequestId()).put("timestamp", entry.getTimestamp())
                         .put("type", entry.getType().name()).put("amount", entry.getAmount().format())
+                        .put("currency", entry.getAmount().getCurrency().name())
                         .put("credit", entry.isCredit()).put("balanceAfter", entry.getBalanceAfter().format())
                         .put("description", entry.getDescription()));
             }
@@ -1520,13 +2428,86 @@ public final class TradingWebBridge {
             Order order = facade.getOrderManager().getOrderByRequest(requestId);
             if (order == null) return new JSONObject().put("success", false).put("message", "Order tidak ditemukan").toString();
             requirePlayerAccount(order.getAccountId());
-            return new JSONObject().put("success", true).put("orderId", order.getId()).put("requestId", order.getRequestId())
+            Instrument instrument = facade.getCatalog().getById(order.getInstrumentId());
+            Currency currency = instrument.getCurrency();
+            BigDecimal filledValue = BigDecimal.ZERO;
+            BigDecimal actualFee = BigDecimal.ZERO;
+            BigDecimal realizedNet = BigDecimal.ZERO;
+            boolean realizedAvailable = !order.isBuy();
+            long filledQuantity = 0;
+            long lastExecutionAt = Long.MIN_VALUE;
+            boolean feeDataAvailable = true;
+            com.tradingglobal3d.core.npc.MarketEngine market = facade.getMarketEngine();
+            com.tradingglobal3d.core.trading.OrderBook book = market.getBook(order.getInstrumentId());
+            if (book != null) for (TradeFill fill : book.getTradeHistory()) {
+                boolean belongsToOrder = order.isBuy()
+                        ? order.getId().equals(fill.getBuyOrderId())
+                        : order.getId().equals(fill.getSellOrderId());
+                if (!belongsToOrder) continue;
+                filledQuantity = Math.addExact(filledQuantity, fill.getQuantity());
+                lastExecutionAt = Math.max(lastExecutionAt, fill.getTimestamp());
+                filledValue = filledValue.add(fill.getPrice().getAmount().multiply(BigDecimal.valueOf(fill.getQuantity())));
+                Money fee = order.isBuy() ? fill.getBuyerFee() : fill.getSellerFee();
+                if (!order.isBuy()) {
+                    Money realized = fill.getSellerRealizedNetPnL();
+                    if (realized == null) realizedAvailable = false;
+                    else realizedNet = realizedNet.add(realized.getAmount());
+                }
+                if (fee == null) feeDataAvailable = false;
+                else actualFee = actualFee.add(fee.getAmount());
+            }
+            boolean executionComplete = filledQuantity == order.getFilledQuantity() && filledQuantity > 0;
+            feeDataAvailable = feeDataAvailable && executionComplete;
+            JSONObject result = new JSONObject().put("success", true).put("orderId", order.getId()).put("requestId", order.getRequestId())
                     .put("accountId", order.getAccountId()).put("instrumentId", order.getInstrumentId())
                     .put("status", order.getStatus().name()).put("filledQuantity", order.getFilledQuantity())
-                    .put("remainingQuantity", order.getRemainingQuantity()).put("canCancel", !order.getStatus().isFinal())
+                    .put("remainingQuantity", order.getRemainingQuantity())
+                    .put("cancelledQuantity", order.getStatus() == OrderStatus.CANCELLED ? order.getRemainingQuantity() : 0)
+                    .put("canCancel", !order.getStatus().isFinal())
                     .put("side", order.getSide().name()).put("type", order.getType().name())
                     .put("quantity", order.getTotalQuantity()).put("createdAt", order.getCreatedAt())
-                    .put("currency", facade.getCatalog().getById(order.getInstrumentId()).getCurrency().name()).toString();
+                    .put("currency", currency.name()).put("lotSize", instrument.getLotSize()).put("feeDataAvailable", feeDataAvailable);
+            result.put("executionDataComplete", executionComplete);
+            if (executionComplete) result.put("lastExecutionAt", lastExecutionAt);
+            Long completedAt = order.getCompletedAt();
+            if (completedAt == null && order.getStatus() == OrderStatus.FILLED && executionComplete
+                    && filledQuantity == order.getTotalQuantity() && lastExecutionAt >= order.getCreatedAt()) {
+                completedAt = lastExecutionAt;
+            }
+            if (completedAt != null) result.put("completedAt", completedAt);
+            if (executionComplete && realizedAvailable) result.put("realizedNetPnlRaw", realizedNet.toPlainString());
+            if (order.getType() == OrderType.LIMIT && order.getLimitPrice() != null)
+                result.put("limitPriceRaw", order.getLimitPrice().getAmount().toPlainString());
+            if (order.isBuy()) {
+                Money held = !order.getStatus().isFinal() && order.getReservedMoney() != null
+                        ? order.getReservedMoney() : Money.zero(currency);
+                result.put("orderCashHeldRaw", held.getAmount().toPlainString())
+                        .put("accountCashAvailableRaw", facade.getAccount(order.getAccountId()).getAvailableCash(currency).getAmount().toPlainString());
+            }
+            String[] funding = order.getId().split("-", 4);
+            if (funding.length == 4 && "LEVERAGE".equals(funding[0])
+                    && ("2".equals(funding[1]) || "3".equals(funding[1])) && funding[3].equals(order.getRequestId())) {
+                BigDecimal principal = new BigDecimal(funding[2]);
+                result.put("leverageMultiplier", Integer.parseInt(funding[1]))
+                        .put("marginPrincipalRaw", principal.toPlainString())
+                        .put("ownCashRaw", feeDataAvailable ? filledValue.add(actualFee).subtract(principal).toPlainString() : JSONObject.NULL);
+            }
+            if (executionComplete) {
+                result.put("filledValueRaw", filledValue.toPlainString())
+                        .put("filledValue", new Money(filledValue, currency).format())
+                        .put("averageFillPriceRaw", filledValue.divide(BigDecimal.valueOf(filledQuantity), 6, java.math.RoundingMode.HALF_UP).toPlainString())
+                        .put("actualFeeRaw", feeDataAvailable ? actualFee.toPlainString() : JSONObject.NULL)
+                        .put("cashImpactRaw", feeDataAvailable
+                                ? (order.isBuy() ? filledValue.add(actualFee) : filledValue.subtract(actualFee)).toPlainString()
+                                : JSONObject.NULL)
+                        .put("cashImpactDirection", order.isBuy() ? "OUTFLOW" : "INFLOW");
+            } else {
+                result.put("filledValueRaw", JSONObject.NULL).put("filledValue", JSONObject.NULL)
+                        .put("averageFillPriceRaw", JSONObject.NULL).put("actualFeeRaw", JSONObject.NULL)
+                        .put("cashImpactRaw", JSONObject.NULL)
+                        .put("cashImpactDirection", order.isBuy() ? "OUTFLOW" : "INFLOW");
+            }
+            return result.toString();
         } catch (Exception error) { return "{\"success\":false}"; }
     }
 
@@ -1534,7 +2515,13 @@ public final class TradingWebBridge {
     public String cancelOrder(String requestId) {
         try {
             Order order = facade.getOrderManager().getOrderByRequest(requestId);
-            if (order != null) { requirePlayerAccount(order.getAccountId()); facade.cancelOrder(order); facade.save(); }
+            if (order == null) return "{\"success\":false,\"message\":\"Order tidak ditemukan\"}";
+            if (order.getStatus().isFinal()) {
+                return "{\"success\":false,\"message\":\"Order sudah final (" + order.getStatus().getLabel() + ") dan tidak dapat dibatalkan\"}";
+            }
+            requirePlayerAccount(order.getAccountId());
+            boolean cancelled = facade.cancelOrder(order);
+            facade.save();
             return getOrderStatus(requestId);
         } catch (Exception error) { return bridgeError(error); }
     }
@@ -1566,42 +2553,43 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String syncClock() {
+        try { facade.syncClock(); return getSnapshot(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
     public String tickClock(int seconds) {
-        try {
-            facade.tick(seconds);
-            return getSnapshot();
-        } catch (Exception e) {
-            try { return new JSONObject().put("success", false).put("error", e.getMessage()).toString(); }
-            catch (JSONException impossible) { return "{\"success\":false}"; }
-        }
+        return "{\"success\":false,\"message\":\"Waktu berjalan otomatis; gunakan sinkronisasi jam\"}";
     }
 
     @JavascriptInterface
     public String skipDay(String requestId) {
-        try { return facade.skipDay(requestId).toString(); }
-        catch (Exception error) {
-            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
-            catch (JSONException impossible) { return "{\"success\":false}"; }
-        }
+        return "{\"success\":false,\"message\":\"Melewati waktu tidak tersedia; dunia berjalan otomatis\"}";
     }
 
     @JavascriptInterface
     public String saveGame() {
         try {
             facade.save();
-            return "{\"success\":true,\"message\":\"Game berhasil disimpan secara atomik\"}";
+            MainActivity act = getActivity();
+            if (act != null) act.notifySaveFailed(false);
+            return new JSONObject().put("success", true).put("message", "Game berhasil disimpan secara atomik").toString();
         } catch (Exception e) {
-            return "{\"success\":false,\"message\":\"" + e.getMessage() + "\"}";
+            MainActivity act = getActivity();
+            if (act != null) act.notifySaveFailed(true);
+            return bridgeError(e);
         }
     }
 
     @JavascriptInterface
     public String loadGame() {
         try {
-            boolean ok = facade.load();
-            return "{\"success\":" + ok + "}";
+            boolean exists = facade.getSaveManager().getSaveFile().exists() || facade.getSaveManager().getBackupFile().exists();
+            boolean ok = exists && facade.startOrResume();
+            return new JSONObject().put("success", ok).toString();
         } catch (Exception e) {
-            return "{\"success\":false,\"message\":\"" + e.getMessage() + "\"}";
+            return bridgeError(e);
         }
     }
 
@@ -1706,21 +2694,27 @@ public final class TradingWebBridge {
             if (capital <= 0) capital = 50_000_000L;
 
             if (mode == com.tradingglobal3d.core.model.GameMode.HISTORICAL_REPLAY) {
-                String datasetId = cfg.optString("datasetId", "US:AAPL");
-                JSONObject replayResult = facade.startHistoricalReplay(datasetId, BigDecimal.valueOf(capital));
-                facade.save();
-                return replayResult.toString();
+                return new JSONObject().put("success", false)
+                        .put("message", "Fitur replay historis telah dinonaktifkan sesuai keputusan produk terbaru. Silakan mainkan pasar utama.").toString();
+            }
+
+            String playerName = cfg.optString("playerName", "").trim();
+            if (!playerName.isEmpty()) {
+                // AU37: Validasi nama sebelum mereset atau menyentuh progres game yang sedang berjalan
+                new com.tradingglobal3d.core.player.PlayerProfileManager().setPlayerName(playerName);
             }
 
             facade.startInternalGame(BigDecimal.valueOf(capital));
+            if (!playerName.isEmpty() && facade.getPlayerProfileManager() != null) {
+                facade.getPlayerProfileManager().setPlayerName(playerName);
+            }
             facade.save();
             return new JSONObject().put("success", true)
                     .put("mode", mode.name())
                     .put("initialCapital", capital)
                     .put("message", "Permainan baru berhasil dimulai dengan modal awal " + Money.of(capital, Currency.IDR).format()).toString();
         } catch (Exception error) {
-            try { return new JSONObject().put("success", false).put("message", error.getMessage()).toString(); }
-            catch (JSONException impossible) { return "{\"success\":false}"; }
+            return bridgeError(error);
         }
     }
 }

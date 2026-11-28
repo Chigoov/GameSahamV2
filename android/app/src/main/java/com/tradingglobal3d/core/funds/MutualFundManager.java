@@ -29,14 +29,13 @@ public final class MutualFundManager {
 
     private void initializeDefaultFunds() {
         funds.clear();
-        java.io.File jsonFile = new java.io.File("src/main/assets/data/katalog_reksadana_24.json");
-        if (!jsonFile.exists()) {
-            jsonFile = new java.io.File("android/app/src/main/assets/data/katalog_reksadana_24.json");
-        }
-        if (jsonFile.exists()) {
-            try {
-                byte[] bytes = java.nio.file.Files.readAllBytes(jsonFile.toPath());
-                String content = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+        try (java.io.InputStream stream = com.tradingglobal3d.core.market.HistoricalDatasetLoader.openAssetStream("data/katalog_reksadana_24.json")) {
+            if (stream != null) {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = stream.read(buf)) != -1) out.write(buf, 0, n);
+                String content = out.toString(java.nio.charset.StandardCharsets.UTF_8.name());
                 JSONArray arr = new JSONArray(content);
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject obj = arr.getJSONObject(i);
@@ -44,11 +43,16 @@ public final class MutualFundManager {
                     String name = obj.getString("name");
                     MutualFund.FundType type = MutualFund.FundType.fromPolicy(obj.getString("enginePolicy"));
                     String manager = obj.getString("manager");
-                    funds.put(id, new MutualFund(id, name, type, manager));
+                    int stockPct = obj.optInt("stockPct", 0);
+                    int bondPct = obj.optInt("bondPct", 0);
+                    int cashPct = obj.optInt("cashPct", 100);
+                    int mgmtFeeBps = obj.optInt("managementFeeBps", 75);
+                    long minBuy = obj.optLong("minBuyIdr", 10000L);
+                    funds.put(id, new MutualFund(id, name, type, manager, stockPct, bondPct, cashPct, mgmtFeeBps, minBuy));
                 }
                 if (funds.size() >= 24) return;
-            } catch (Exception ignored) {}
-        }
+            }
+        } catch (Exception ignored) {}
         funds.put("FUND-MM-01", new MutualFund(
                 "FUND-MM-01",
                 "Nusantara Kas Lancar",
@@ -157,7 +161,7 @@ public final class MutualFundManager {
 
     public synchronized void restoreState(JSONArray arr) throws JSONException {
         MutualFundManager staged = new MutualFundManager();
-        if (arr == null || arr.length() != staged.funds.size()) throw new IllegalArgumentException("Katalog reksa dana tersimpan tidak lengkap");
+        if (arr == null) throw new IllegalArgumentException("Katalog reksa dana tersimpan tidak lengkap");
         Set<String> seen = new HashSet<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject obj = arr.getJSONObject(i);
@@ -166,6 +170,9 @@ public final class MutualFundManager {
             if (fund == null || !seen.add(id)) throw new IllegalArgumentException("ID reksa dana tidak dikenal/duplikat");
             fund.restoreState(obj);
         }
+        // Only the complete original three-fund catalog may gain empty products during upgrade.
+        if (seen.size() != staged.funds.size() && !seen.equals(Set.of("FUND-MM-01", "FUND-FI-01", "FUND-EQ-01")))
+            throw new IllegalArgumentException("Katalog reksa dana tersimpan tidak lengkap");
         funds.clear(); funds.putAll(staged.funds);
     }
 }

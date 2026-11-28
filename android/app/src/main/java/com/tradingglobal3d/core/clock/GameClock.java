@@ -12,8 +12,8 @@ import java.util.Objects;
  * Mengontrol tanggal bursa, waktu sesi (WIB / UTC+7), percepatan, dan pause.
  */
 public final class GameClock {
-    public static final long FOREGROUND_GAME_SECONDS_PER_REAL_SECOND = 96L;
-    public static final long INACTIVE_GAME_SECONDS_PER_REAL_SECOND = 24L;
+    public static final long FOREGROUND_GAME_SECONDS_PER_REAL_SECOND = 48L; // 1 Hari Game = 30 Menit Nyata (48x)
+    public static final long INACTIVE_GAME_SECONDS_PER_REAL_SECOND = 48L;
     public static final long SECONDS_PER_GAME_DAY = 86400L;
     public static final long MS_PER_GAME_DAY = 86400000L;
 
@@ -27,7 +27,7 @@ public final class GameClock {
     public GameClock(LocalDate startDate, LocalTime startTime) {
         this.currentDate = Objects.requireNonNull(startDate);
         this.currentTime = Objects.requireNonNull(startTime);
-        this.isPaused = true;
+        this.isPaused = false;
         this.speedMultiplier = 1;
         this.gameMsRemainder = 0;
         this.isForeground = true;
@@ -62,17 +62,15 @@ public final class GameClock {
     }
 
     /**
-     * Konversi eksak real millisecond ke game millisecond sesuai kontrak TIME-ACCEPTANCE.
-     * Foreground 1x: 96 game ms / real ms (900 detik nyata = 1 hari game / 86400 detik game).
-     * Foreground 2x: 192 game ms / real ms.
-     * Foreground 5x: 480 game ms / real ms.
-     * Inactive (background / ditutup): 24 game ms / real ms (3600 detik nyata = 1 hari game, mengabaikan speedMultiplier).
+     * Satu kalender dunia: 24 game ms per real ms pada semua lifecycle.
+     * Parameter lama dipertahankan untuk membaca save/caller lama, bukan kontrol laju pemain.
      */
     public static long convertRealMsToGameMs(long realMs, boolean foreground, int speedMultiplier) {
         if (realMs < 0) throw new IllegalArgumentException("Waktu tidak boleh negatif");
-        long rate = foreground ? (FOREGROUND_GAME_SECONDS_PER_REAL_SECOND * (long) speedMultiplier)
-                               : INACTIVE_GAME_SECONDS_PER_REAL_SECOND;
-        return Math.multiplyExact(realMs, rate);
+        // Speed multiplier dinonaktifkan: pemain tidak memiliki kontrol percepatan.
+        // Foreground dan inactive selalu pada rate dasar masing-masing.
+        long baseRate = foreground ? FOREGROUND_GAME_SECONDS_PER_REAL_SECOND : INACTIVE_GAME_SECONDS_PER_REAL_SECOND;
+        return Math.multiplyExact(realMs, baseRate);
     }
 
     /**
@@ -118,51 +116,8 @@ public final class GameClock {
     }
 
     public MarketSession getMarketSession(MarketExchange exchange) {
-        int hour = currentTime.getHour();
-        int minute = currentTime.getMinute();
-        int totalMinutes = hour * 60 + minute;
-
-        if (exchange == MarketExchange.US) {
-            // US Markets (NYSE/NASDAQ) pada waktu simulasi game WIB
-            // Sesi reguler 21:30 - 04:00 WIB (09:30 - 16:00 New York Time)
-            // 21:00 - 21:29: Pre-opening
-            if (totalMinutes >= 1260 && totalMinutes < 1290) {
-                return MarketSession.PRE_OPENING;
-            }
-            // 21:30 - 23:59 dan 00:00 - 03:59: Sesi Perdagangan US Aktif
-            if (totalMinutes >= 1290 || totalMinutes < 240) {
-                return MarketSession.SESSION_1;
-            }
-            // 04:00 - 04:30: Post-closing
-            if (totalMinutes >= 240 && totalMinutes <= 270) {
-                return MarketSession.POST_CLOSING;
-            }
-            return MarketSession.CLOSED;
-        }
-
-        // Default IDX (WIB)
-        // 08:45 - 08:59: Pre-opening
-        if (totalMinutes >= 525 && totalMinutes < 540) {
-            return MarketSession.PRE_OPENING;
-        }
-        // 09:00 - 11:30: Sesi 1
-        if (totalMinutes >= 540 && totalMinutes <= 690) {
-            return MarketSession.SESSION_1;
-        }
-        // 11:31 - 13:29: Break
-        if (totalMinutes > 690 && totalMinutes < 810) {
-            return MarketSession.BREAK;
-        }
-        // 13:30 - 15:49: Sesi 2
-        if (totalMinutes >= 810 && totalMinutes < 950) {
-            return MarketSession.SESSION_2;
-        }
-        // 15:50 - 16:00: Post-closing
-        if (totalMinutes >= 950 && totalMinutes <= 960) {
-            return MarketSession.POST_CLOSING;
-        }
-
-        return MarketSession.CLOSED;
+        Objects.requireNonNull(exchange, "exchange");
+        return MarketSession.SESSION_1;
     }
 
     public boolean isTradingOpenFor(MarketExchange exchange) {
@@ -174,7 +129,7 @@ public final class GameClock {
     }
 
     public String getFormattedDate() {
-        return currentDate.format(DateTimeFormatter.ofPattern("dd MMM yyyy"));
+        return currentDate.format(DateTimeFormatter.ofPattern("dd MMMM yyyy", java.util.Locale.forLanguageTag("id-ID")));
     }
 
     public String getFormattedTime() {

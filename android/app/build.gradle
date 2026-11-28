@@ -10,8 +10,8 @@ android {
         applicationId "com.tradingglobal3d.mobile"
         minSdk 26
         targetSdk 36
-        versionCode 1
-        versionName "1.0.0-2d-portrait"
+        versionCode 2
+        versionName "1.0.1-2d-portrait"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -43,7 +43,12 @@ android {
     applicationVariants.all { variant ->
         variant.mergeAssetsProvider.configure {
             doLast {
-                delete fileTree(dir: outputDir, includes: ['**/idx_bbca_daily.csv', '**/us_aapl_daily.csv'])
+                delete fileTree(dir: outputDir, includes: [
+                    '**/idx_bbca_daily.csv',
+                    '**/us_aapl_daily.csv',
+                    '**/dashboard-*.html',
+                    '**/preview-before-after.html'
+                ])
             }
         }
     }

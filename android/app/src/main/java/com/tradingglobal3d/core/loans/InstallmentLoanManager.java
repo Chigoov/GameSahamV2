@@ -26,6 +26,15 @@ public final class InstallmentLoanManager {
 
     private CollectionManager collectionManager;
     private final Map<String, LoanContract> loans = new LinkedHashMap<>();
+    private double currentMacroLoanRateAnnual = 10.75;
+
+    public synchronized void updateMacroLoanRate(double annualRate) {
+        if (annualRate > 0) this.currentMacroLoanRateAnnual = annualRate;
+    }
+
+    public synchronized double getCurrentMacroLoanRateAnnual() {
+        return currentMacroLoanRateAnnual;
+    }
 
     public synchronized void bindCollectionManager(CollectionManager collections) {
         Objects.requireNonNull(collections, "Registry koleksi wajib tersedia");
@@ -49,12 +58,15 @@ public final class InstallmentLoanManager {
                 throw new IllegalArgumentException("Agunan tidak mempunyai pinjaman aktif");
         }
     }
+    public static final long MIN_PRINCIPAL_IDR = 1_000_000;
+
     private void validateProduct(String productId, Account account, Money principal, int tenor) {
         Objects.requireNonNull(account); Objects.requireNonNull(principal);
-        boolean personal = "LOAN-PERS-01".equals(productId), corporate = "LOAN-CORP-01".equals(productId);
+        boolean personal = "LOAN-PERS-01".equals(productId) || "LOAN-PERS-02".equals(productId);
+        boolean corporate = "LOAN-CORP-01".equals(productId);
         if ((!personal && !corporate) || (personal && account.getType() != AccountType.PERSONAL)
                 || (corporate && account.getType() != AccountType.COMPANY) || principal.getCurrency() != Currency.IDR
-                || principal.isLessThan(Money.of(1_000_000, Currency.IDR)) || (tenor != 7 && tenor != 14 && tenor != 30))
+                || principal.isLessThan(Money.of(MIN_PRINCIPAL_IDR, Currency.IDR)) || (tenor != 7 && tenor != 14 && tenor != 30))
             throw new IllegalArgumentException("Produk, akun, pokok atau tenor tidak sah");
     }
     private String payload(String productId, Account account, Money principal, int tenor, CollectibleItem collateral) {
@@ -72,6 +84,11 @@ public final class InstallmentLoanManager {
             maximum = collateral.getCurrentValuation().subtract(collateral.getMaintenanceArrears()).multiply(new BigDecimal("0.5"));
             if (maximum.isNegative()) maximum = Money.zero(Currency.IDR);
             basis = collateral.getCurrentValuation().getAmount().toPlainString() + ":" + collateral.getMaintenanceArrears().getAmount().toPlainString();
+        } else if (productId.equals("LOAN-PERS-02")) {
+            if (collateral != null) throw new IllegalArgumentException("Pembiayaan tanpa agunan tidak menerima agunan");
+            maximum = Money.of(50_000_000L, Currency.IDR).subtract(getTotalOutstandingPrincipal(account.getId()));
+            if (maximum.isNegative()) maximum = Money.zero(Currency.IDR);
+            basis = "COLLATERAL_FREE:" + maximum.getAmount().toPlainString();
         } else {
             if (collateral != null || cashflowLimit == null || cashflowLimit.getCurrency() != Currency.IDR || cashflowLimit.isNegative())
                 throw new IllegalArgumentException("Batas pinjaman perusahaan wajib berasal arus kas operasi aktual");
@@ -80,18 +97,27 @@ public final class InstallmentLoanManager {
             basis = cashflowLimit.getAmount().toPlainString() + ":" + getTotalOutstandingPrincipal(account.getId()).getAmount().toPlainString();
         }
         Money fee = principal.multiply(LoanContract.DISBURSEMENT_FEE_RATE);
+        BigDecimal dailyRate = BigDecimal.valueOf(currentMacroLoanRateAnnual).divide(BigDecimal.valueOf(36500), 8, RoundingMode.HALF_UP);
         String version;
         try {
-            byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest((payload(productId, account, principal, tenor, collateral) + "|" + basis).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest((payload(productId, account, principal, tenor, collateral) + "|" + basis + "|" + dailyRate.toPlainString()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             StringBuilder hex = new StringBuilder(); for (byte value : hash) hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 255)); version = hex.toString();
         } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+        LoanContract tempContract = new LoanContract("TEMP", productId, account.getId(), principal, tenor, 0, dailyRate);
+        Money dailyEst = tempContract.getDailyInstallmentEstimate();
         return new JSONObject().put("success", true).put("eligible", principal.compareTo(maximum) <= 0)
                 .put("quoteVersion", version).put("productId", productId).put("accountId", account.getId())
                 .put("principalRaw", principal.getAmount().toPlainString()).put("maxPrincipalRaw", maximum.getAmount().toPlainString())
                 .put("feeRaw", fee.getAmount().toPlainString()).put("netCashRaw", principal.subtract(fee).getAmount().toPlainString())
                 .put("tenorDays", tenor).put("collateralId", collateral == null ? JSONObject.NULL : collateral.getId())
-                .put("eligibilityRule", collateral == null ? "ACTUAL_COMPANY_CASHFLOW_LESS_OUTSTANDING" : "HALF_NET_COLLECTION_VALUE")
-                .put("currency", "IDR");
+                .put("eligibilityRule", collateral != null ? "HALF_NET_COLLECTION_VALUE" :
+                        account.getType() == AccountType.PERSONAL ? "PERSONAL_LIMIT_LESS_OUTSTANDING" : "ACTUAL_COMPANY_CASHFLOW_LESS_OUTSTANDING")
+                .put("currency", "IDR")
+                .put("dailyRateRaw", dailyRate.toPlainString())
+                .put("dailyRate", String.format(Locale.ROOT, "%.3f%% / hari (%.2f%% p.a.)", (currentMacroLoanRateAnnual / 365.0), currentMacroLoanRateAnnual))
+                .put("annualRate", currentMacroLoanRateAnnual)
+                .put("dailyEstimateRaw", dailyEst.getAmount().toPlainString())
+                .put("dailyEstimate", dailyEst.format());
     }
     public synchronized JSONObject disburseReviewedLoan(String requestId, String productId, Account account, Money principal,
             int tenor, CollectibleItem collateral, Money cashflowLimit, String expectedQuoteVersion, EconomyLedger ledger, long now) throws JSONException {
@@ -115,6 +141,22 @@ public final class InstallmentLoanManager {
                 .put("status", "SETTLED").put("quoteVersion", expectedQuoteVersion).put("collateralId", collateral == null ? JSONObject.NULL : collateral.getId());
         loan.recordDisbursement(input, receipt);
         return new JSONObject(receipt.toString());
+    }
+
+    public synchronized int releaseAllCollateralsPreservingDebt() {
+        int releasedCount = 0;
+        if (collectionManager != null) {
+            for (CollectibleItem item : collectionManager.getAllItems()) {
+                if (item.isPledged()) {
+                    item.releasePledgeMigration();
+                    releasedCount++;
+                }
+            }
+        }
+        for (LoanContract loan : loans.values()) {
+            loan.detachCollateral();
+        }
+        return releasedCount;
     }
 
     public synchronized void reset() {
@@ -172,7 +214,8 @@ public final class InstallmentLoanManager {
         Objects.requireNonNull(account, "Akun pinjaman wajib tersedia");
         Objects.requireNonNull(principal, "Pokok pinjaman wajib tersedia");
         Objects.requireNonNull(ledger, "Ledger wajib tersedia");
-        boolean personal = "LOAN-PERS-01".equals(productId), corporate = "LOAN-CORP-01".equals(productId);
+        boolean personal = "LOAN-PERS-01".equals(productId) || "LOAN-PERS-02".equals(productId);
+        boolean corporate = "LOAN-CORP-01".equals(productId);
         if ((!personal && !corporate) || (personal && account.getType() != AccountType.PERSONAL)
                 || (corporate && account.getType() != AccountType.COMPANY)) throw new IllegalArgumentException("Produk tidak sesuai jenis akun peminjam");
         if (now < 0) throw new IllegalArgumentException("Timestamp pencairan tidak sah");
@@ -189,7 +232,8 @@ public final class InstallmentLoanManager {
         Money netDisbursed = principal.subtract(fee);
 
         String loanId = "LN-" + now + "-" + (loans.size() + 1);
-        LoanContract contract = new LoanContract(loanId, productId, account.getId(), principal, tenorDays, now);
+        BigDecimal dailyRate = BigDecimal.valueOf(currentMacroLoanRateAnnual).divide(BigDecimal.valueOf(36500), 8, RoundingMode.HALF_UP);
+        LoanContract contract = new LoanContract(loanId, productId, account.getId(), principal, tenorDays, now, dailyRate);
         loans.put(loanId, contract);
 
         // Kreditkan kas bersih ke akun
@@ -204,7 +248,7 @@ public final class InstallmentLoanManager {
         res.put("disbursementFee", fee.format());
         res.put("netCashDisbursed", netDisbursed.format());
         res.put("tenorDays", tenorDays);
-        res.put("dailyRate", "0.05% / hari");
+        res.put("dailyRate", String.format(Locale.ROOT, "%.3f%% / hari (%.2f%% p.a.)", (currentMacroLoanRateAnnual / 365.0), currentMacroLoanRateAnnual));
         res.put("dailyEstimate", contract.getDailyInstallmentEstimate().format());
         res.put("message", "Pencairan pinjaman " + loanId + " berhasil! Kas bersih " + netDisbursed.format() + " telah masuk ke akun.");
         return res;
@@ -221,6 +265,10 @@ public final class InstallmentLoanManager {
 
     public synchronized void processDailyAccrual(long gameTimestamp) {
         for (LoanContract loan : loans.values()) loan.processDailyAccrual(gameTimestamp);
+    }
+
+    public synchronized void processRealTimeAccrual(long realTimestamp) {
+        for (LoanContract loan : loans.values()) loan.processRealTimeAccrual(realTimestamp);
     }
 
     public synchronized JSONArray exportState() throws JSONException {

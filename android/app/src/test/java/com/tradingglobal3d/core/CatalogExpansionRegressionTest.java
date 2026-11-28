@@ -87,14 +87,14 @@ public class CatalogExpansionRegressionTest {
         saves.save(state);
         TradingFacade game = current(saves);
         assertTrue(game.load());
-        assertEquals(101, game.getCatalog().getAllInstruments().size());
+        assertEquals(103, game.getCatalog().getAllInstruments().size());
         assertEquals(Money.of(125, Currency.IDR), game.getCatalog().getById("IDX:NCLD").getCurrentPrice());
         assertEquals(100, game.getPersonalAccount().getPosition("IDX:NCLD").getQuantity());
         assertNull(game.getAccount("ACC-NPC-MM-01").getPosition("IDX:NCLD"));
         game.save();
         TradingFacade restored = current(saves);
         assertTrue(restored.load());
-        assertEquals(101, restored.getCatalog().getAllInstruments().size());
+        assertEquals(103, restored.getCatalog().getAllInstruments().size());
         assertNull(restored.getAccount("ACC-NPC-MM-01").getPosition("IDX:NCLD"));
     }
 
@@ -134,7 +134,7 @@ public class CatalogExpansionRegressionTest {
         SaveState state = saves.load().getState();
         JSONArray entries = state.getRuntimeState().getJSONObject("catalog").getJSONArray("instruments");
         for (int i = 0; i < entries.length(); i++) if ("US:NEE".equals(entries.getJSONObject(i).getString("id"))) { entries.remove(i); break; }
-        assertEquals(99, entries.length()); saves.save(state);
+        assertEquals(101, entries.length()); Files.writeString(saves.getSaveFile().toPath(), state.toJsonString(), StandardCharsets.UTF_8);
         assertFalse(current(saves).load());
     }
 
@@ -144,7 +144,7 @@ public class CatalogExpansionRegressionTest {
         SaveState before = saves.load().getState();
         TradingFacade game = current(saves);
         assertTrue(game.load());
-        assertEquals(100, game.getCatalog().getActiveUniverse().size());
+        assertEquals(102, game.getCatalog().getActiveUniverse().size());
         assertEquals(Money.of(50_000_000, Currency.IDR), game.getPersonalAccount().getTotalCash(Currency.IDR));
         assertEquals(100, game.getPersonalAccount().getPosition("IDX:BBCA").getQuantity());
         assertEquals(Money.of(11250, Currency.IDR), game.getCatalog().getById("IDX:BBCA").getCurrentPrice());
@@ -164,7 +164,7 @@ public class CatalogExpansionRegressionTest {
         TradingFacade reloaded = current(saves);
         assertTrue(reloaded.load());
         assertEquals(0, reloaded.getAccount("ACC-NPC-MM-01").getPosition("US:NEE").getQuantity());
-        assertEquals(100, reloaded.getCatalog().getAllInstruments().size());
+        assertEquals(102, reloaded.getCatalog().getAllInstruments().size());
         assertTrue(reloaded.reconcileAll());
     }
 
@@ -175,13 +175,13 @@ public class CatalogExpansionRegressionTest {
             JSONObject saved = state.getRuntimeState().getJSONObject("catalog");
             if (legacy) saved.getJSONArray("instruments").remove(0);
             else saved.put("catalogVersion", 2);
-            saves.save(state);
+            Files.writeString(saves.getSaveFile().toPath(), state.toJsonString(), StandardCharsets.UTF_8);
             byte[] bytes = Files.readAllBytes(saves.getSaveFile().toPath());
             TradingFacade game = current(saves);
             game.initializeNewGame(GameMode.INTERNAL_MARKET, BigDecimal.valueOf(75_000_000));
             assertFalse(game.load());
             assertEquals(Money.of(75_000_000, Currency.IDR), game.getPersonalAccount().getTotalCash(Currency.IDR));
-            assertEquals(100, game.getCatalog().getAllInstruments().size());
+            assertEquals(102, game.getCatalog().getAllInstruments().size());
             assertArrayEquals(bytes, Files.readAllBytes(saves.getSaveFile().toPath()));
         }
     }
@@ -191,7 +191,7 @@ public class CatalogExpansionRegressionTest {
             SaveManager saves = legacySave();
             SaveState state = saves.load().getState();
             state.getRuntimeState().getJSONObject("catalog").put("catalogVersion", version);
-            saves.save(state);
+            Files.writeString(saves.getSaveFile().toPath(), state.toJsonString(), StandardCharsets.UTF_8);
             assertFalse("Invalid catalogVersion: " + version, current(saves).load());
         }
         for (String id : new String[]{"IDX:BBCA", "IDX:UNKNOWN"}) {
@@ -199,7 +199,7 @@ public class CatalogExpansionRegressionTest {
             SaveState state = saves.load().getState();
             JSONArray entries = state.getRuntimeState().getJSONObject("catalog").getJSONArray("instruments");
             entries.put(new JSONObject(entries.getJSONObject(0).toString()).put("id", id));
-            saves.save(state);
+            Files.writeString(saves.getSaveFile().toPath(), state.toJsonString(), StandardCharsets.UTF_8);
             assertFalse(current(saves).load());
         }
     }
