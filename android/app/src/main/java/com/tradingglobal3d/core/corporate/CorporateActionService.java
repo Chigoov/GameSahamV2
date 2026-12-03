@@ -1,6 +1,7 @@
 package com.tradingglobal3d.core.corporate;
 
 import com.tradingglobal3d.core.economy.EconomyLedger;
+import com.tradingglobal3d.core.economy.LedgerEntry;
 import com.tradingglobal3d.core.economy.LedgerEntryType;
 import com.tradingglobal3d.core.market.Instrument;
 import com.tradingglobal3d.core.model.Account;
@@ -26,6 +27,8 @@ public final class CorporateActionService {
     private final Map<String, org.json.JSONObject> participations = new LinkedHashMap<>();
     private final Map<String, Map<String, Long>> recordedShareholdings = new LinkedHashMap<>();
     private final Map<String, Set<String>> splitExecutions = new LinkedHashMap<>();
+    public record SplitChange(long before, long after, Long timestamp) {}
+    private final Map<String, Map<String, SplitChange>> splitChanges = new LinkedHashMap<>();
     private com.tradingglobal3d.core.market.InstrumentCatalog shareSupplyCatalog;
 
     public synchronized void bindShareSupplyCatalog(com.tradingglobal3d.core.market.InstrumentCatalog catalog) {
@@ -184,12 +187,14 @@ public final class CorporateActionService {
         ipoSubscriptions.clear();
         agendas.clear();
         offers.clear(); participations.clear(); recordedShareholdings.clear(); splitExecutions.clear();
+        splitChanges.clear();
         initializeSampleActions();
     }
 
     public synchronized void reset(LocalDate gameBase) {
         watchedIpos.clear();
         corporateActions.clear(); ipoOfferings.clear(); ipoSubscriptions.clear(); agendas.clear(); offers.clear(); participations.clear(); recordedShareholdings.clear(); splitExecutions.clear();
+        splitChanges.clear();
         IpoOffering cloudIpo = new IpoOffering(
                 "IPO-CLOUD", "NCLD", "PT Nusantara Cloud Tech Tbk", Currency.IDR,
                 Money.of(500, Currency.IDR), 100, 20_000_000L,
@@ -527,6 +532,18 @@ public final class CorporateActionService {
         org.json.JSONObject splitReceipts = new org.json.JSONObject();
         for (Map.Entry<String, Set<String>> entry : splitExecutions.entrySet()) splitReceipts.put(entry.getKey(), new org.json.JSONArray(entry.getValue()));
         root.put("splitExecutions", splitReceipts);
+        if (!splitChanges.isEmpty()) {
+            org.json.JSONObject quantities = new org.json.JSONObject();
+            for (var entry : splitChanges.entrySet()) {
+                org.json.JSONObject accounts = new org.json.JSONObject();
+                for (var account : entry.getValue().entrySet()) {
+                    SplitChange change = account.getValue();
+                    accounts.put(account.getKey(), new org.json.JSONArray().put(change.before()).put(change.after()).put(change.timestamp()));
+                }
+                quantities.put(entry.getKey(), accounts);
+            }
+            root.put("splitChanges", quantities);
+        }
 
         return root;
     }
@@ -538,6 +555,7 @@ public final class CorporateActionService {
         ipoSubscriptions.clear();
         agendas.clear();
         offers.clear(); participations.clear(); recordedShareholdings.clear(); splitExecutions.clear();
+        splitChanges.clear();
 
         if (root.has("corporateActions")) {
             org.json.JSONArray arr = root.getJSONArray("corporateActions");
@@ -662,19 +680,98 @@ public final class CorporateActionService {
                 splitExecutions.put(actionId, beneficiaries);
             }
         }
+        if (root.has("splitChanges")) {
+            org.json.JSONObject quantities = root.getJSONObject("splitChanges");
+            var actions = quantities.keys();
+            while (actions.hasNext()) {
+                String actionId = actions.next();
+                Set<String> recipients = splitExecutions.get(actionId);
+                if (recipients == null) throw new IllegalArgumentException("Perubahan saham tidak memiliki bukti split");
+                CorporateAction action = corporateActions.stream().filter(a -> a.getId().equals(actionId)).findFirst().orElseThrow();
+                org.json.JSONObject accounts = quantities.getJSONObject(actionId);
+                Map<String, SplitChange> changes = new LinkedHashMap<>();
+                var ids = accounts.keys();
+                while (ids.hasNext()) {
+                    String id = ids.next();
+                    org.json.JSONArray row = accounts.getJSONArray(id);
+                    long before = row.getLong(0), after = row.getLong(1);
+                    Long timestamp = row.isNull(2) ? null : row.getLong(2);
+                    if (row.length() != 3 || before < 0 || after < 0 || !recipients.contains(id)
+                            || (timestamp != null && timestamp < 0) || BigDecimal.valueOf(before).multiply(action.getValueOrRatio())
+                            .setScale(0, RoundingMode.DOWN).compareTo(BigDecimal.valueOf(after)) != 0)
+                        throw new IllegalArgumentException("Jumlah saham hasil split tidak sah");
+                    changes.put(id, new SplitChange(before, after, timestamp));
+                }
+                if (!changes.keySet().equals(recipients)) throw new IllegalArgumentException("Bukti jumlah saham hasil split tidak lengkap");
+                splitChanges.put(actionId, changes);
+            }
+        }
     }
 
     public synchronized boolean receivedSplit(String actionId, String accountId) {
         return splitExecutions.getOrDefault(actionId, Collections.emptySet()).contains(accountId);
     }
 
-    private static Set<String> splitBeneficiaries(Instrument instrument, Collection<Account> accounts) {
-        Set<String> ids = new LinkedHashSet<>();
-        for (Account account : accounts) {
-            Position position = account.getPosition(instrument.getId());
-            if (position != null && position.getAcquisitionFeeQuantity() > 0) ids.add(account.getId());
+    public synchronized Long getRecordedShares(String actionId, String accountId) {
+        Map<String, Long> registered = recordedShareholdings.get(actionId);
+        return registered == null ? null : registered.getOrDefault(accountId, 0L);
+    }
+
+    public synchronized SplitChange getSplitChange(String actionId, String accountId) {
+        return splitChanges.getOrDefault(actionId, Collections.emptyMap()).get(accountId);
+    }
+
+    public record OwnershipChange(String id, String accountId, String type, long delta, Long timestamp, LocalDate date) {}
+
+    public synchronized List<OwnershipChange> getOwnershipChanges(Instrument instrument, Set<String> visibleAccounts,
+            EconomyLedger ledger) throws org.json.JSONException {
+        List<OwnershipChange> result = new ArrayList<>();
+        String instrumentId = instrument.getId();
+        for (CorporateAction action : corporateActions) {
+            String actionKey = action.getTicker().contains(":") ? action.getTicker()
+                    : (action.getCurrency() == Currency.USD ? "US:" : "IDX:") + action.getTicker();
+            if (!instrumentId.equals(actionKey)) continue;
+            for (var entry : splitChanges.getOrDefault(action.getId(), Collections.emptyMap()).entrySet()) {
+                if (!visibleAccounts.contains(entry.getKey())) continue;
+                SplitChange c = entry.getValue();
+                if (c.before() != c.after()) result.add(new OwnershipChange(action.getId() + ":" + entry.getKey(),
+                        entry.getKey(), action.getType().name(), c.after() - c.before(), c.timestamp(), action.getExecutionDate()));
+            }
         }
-        return ids;
+        for (var entry : participations.entrySet()) {
+            var request = entry.getValue();
+            String owner = request.getString("accountId");
+            if (!"SETTLED".equals(request.getString("status")) || !visibleAccounts.contains(owner)) continue;
+            var offer = offers.get(request.getString("offerId"));
+            String kind = offer.getString("kind");
+            long shares = request.getLong("shares"), delta;
+            if (instrumentId.equals(offer.getString("instrumentId"))) {
+                delta = "RIGHTS_ISSUE".equals(kind) ? shares : -shares;
+            } else if ("MERGER_TENDER".equals(kind) && instrumentId.equals(offer.getString("targetInstrumentId"))) {
+                delta = BigDecimal.valueOf(shares).multiply(new BigDecimal(offer.getString("exchangeRatio")))
+                        .setScale(0, RoundingMode.DOWN).longValueExact();
+            } else continue;
+            Long time = request.has("settledTimestamp") ? request.getLong("settledTimestamp") : null;
+            if (delta != 0) result.add(new OwnershipChange(entry.getKey(), owner, kind, delta, time,
+                    LocalDate.parse(offer.getString("settlementDate"))));
+        }
+        for (IpoSubscription subscription : ipoSubscriptions) {
+            if (!visibleAccounts.contains(subscription.getAccountId()) || subscription.getAllottedLots() == 0) continue;
+            IpoOffering ipo = ipoOfferings.get(subscription.getIpoId());
+            if (ipo == null || !ipo.isDistributed() || !(ipo.getCurrency() == Currency.USD ? "US:" : "IDX:")
+                    .concat(ipo.getTicker()).equals(instrumentId)) continue;
+            LedgerEntry payment = ledger.getProcessedEntry("IPO-PAY-" + subscription.getId());
+            if (payment == null || payment.isCredit() || !subscription.getAccountId().equals(payment.getAccountId())) continue;
+            result.add(new OwnershipChange(subscription.getId(), subscription.getAccountId(), "IPO_DISTRIBUTED",
+                    Math.multiplyExact(subscription.getAllottedLots(), ipo.getLotSize()), payment.getTimestamp(), ipo.getDistributionDate()));
+        }
+        return result;
+    }
+
+    private void recordSplit(CorporateAction action, Map<String, SplitChange> changes) {
+        if (!corporateActions.contains(action)) return;
+        splitExecutions.put(action.getId(), new LinkedHashSet<>(changes.keySet()));
+        splitChanges.put(action.getId(), changes);
     }
 
     /**
@@ -727,7 +824,7 @@ public final class CorporateActionService {
         BigDecimal ratio = action.getValueOrRatio(); // e.g. 5.0 untuk 1:5 split
         if (action.isExecuted() || action.isCancelled()) return;
         if (ratio.signum() <= 0) throw new IllegalArgumentException("Rasio split wajib positif");
-        Set<String> beneficiaries = splitBeneficiaries(instrument, accounts);
+        Map<String, SplitChange> changes = new LinkedHashMap<>();
         instrument.validateShareSupplyEvent("SPLIT:" + action.getId(), ratio, 0, 0);
         for (Account account : accounts) {
             Position position = account.getPosition(instrument.getId());
@@ -749,6 +846,7 @@ public final class CorporateActionService {
                         pos.getRealizedPnLAmount(), pos.getAcquisitionFeesRemaining(),
                         BigDecimal.valueOf(pos.getAcquisitionFeeQuantity()).multiply(ratio).longValueExact());
                 acc.addPosition(splitPos);
+                changes.put(acc.getId(), new SplitChange(pos.getQuantity(), newQty, null));
             }
         }
 
@@ -758,7 +856,7 @@ public final class CorporateActionService {
         Money newInstPrice = new Money(instrument.getCurrentPrice().getAmount().divide(ratio, instrument.getCurrency().getDecimalPlaces(), RoundingMode.HALF_UP), instrument.getCurrency());
         instrument.updatePrice(newInstPrice, 0);
         action.markExecuted();
-        if (corporateActions.contains(action)) splitExecutions.put(action.getId(), beneficiaries);
+        recordSplit(action, changes);
     }
 
     public synchronized void executeStockSplit(CorporateAction action, Instrument instrument, Collection<Account> accounts,
@@ -766,7 +864,7 @@ public final class CorporateActionService {
         if (action.isExecuted() || action.isCancelled()) return;
         BigDecimal ratio = action.getValueOrRatio();
         if (ratio.signum() <= 0) throw new IllegalArgumentException("Rasio split wajib positif");
-        Set<String> beneficiaries = splitBeneficiaries(instrument, accounts);
+        Map<String, SplitChange> changes = new LinkedHashMap<>();
         instrument.validateShareSupplyEvent("SPLIT:" + action.getId(), ratio, 0, 0);
         BigDecimal splitPrice = instrument.getCurrentPrice().getAmount().divide(ratio, 8, RoundingMode.HALF_UP);
         for (Account account : accounts) {
@@ -792,6 +890,7 @@ public final class CorporateActionService {
                             .divide(exactFeeQuantity, position.getCurrency().getDecimalPlaces(), RoundingMode.DOWN), position.getCurrency());
             account.addPosition(new Position(position.getTicker(), position.getExchange(), position.getCurrency(), whole, average, splitPrice,
                     realized, remainingFees, feeQuantity));
+            changes.put(account.getId(), new SplitChange(position.getQuantity(), whole, timestamp));
             Money cashInLieu = new Money(fractional.multiply(splitPrice), position.getCurrency());
             if (cashInLieu.isPositive()) ledger.recordMutation("SPLIT-FRACTION-" + action.getId() + "-" + account.getId(), account, LedgerEntryType.TRADE_SELL, cashInLieu, true, timestamp, "Cash-in-lieu fraksi reverse split " + action.getId());
         }
@@ -799,7 +898,7 @@ public final class CorporateActionService {
         instrument.adjustSplitReferencePrices(ratio);
         instrument.updatePrice(new Money(splitPrice, instrument.getCurrency()), 0);
         action.markExecuted();
-        if (corporateActions.contains(action)) splitExecutions.put(action.getId(), beneficiaries);
+        recordSplit(action, changes);
         if (shareSupplyCatalog != null) shareSupplyCatalog.recalculateAllIndices();
     }
 

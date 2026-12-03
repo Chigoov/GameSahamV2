@@ -46,6 +46,83 @@ public class TradingWebBridgeTest {
     }
 
     @Test
+    public void shareholderAgendaUsesOnlyItsOwnExchangeForEntitlement() throws Exception {
+        var account = facade.getPersonalAccount();
+        account.addPosition(new Position("BBCA", "IDX", Currency.IDR, 100, BigDecimal.TEN, BigDecimal.TEN));
+        account.addPosition(new Position("BBCA", "US", Currency.USD, 7, BigDecimal.TEN, BigDecimal.TEN));
+        var service = facade.getCorporateService();
+        var local = service.getAgenda("RUPS-BBCA-01");
+        var overseas = new com.tradingglobal3d.core.corporate.ShareholderMeetingAgenda("QA-US-BBCA", "US:BBCA",
+                "Agenda QA", "QA", local.getRecordingDate());
+        service.registerAgenda(overseas);
+        JSONArray upcoming = new JSONObject(bridge.getIssuerRightsHistory("IDX:BBCA")).getJSONArray("calendar");
+        JSONObject meeting = upcoming.getJSONObject(0);
+        assertEquals(local.getId(), meeting.getString("id"));
+        assertEquals("UPCOMING", meeting.getString("status"));
+        assertTrue(meeting.isNull("recordedShares"));
+        assertEquals(local.getRecordingDate().toString(), meeting.getString("recordingDate"));
+        assertEquals(local.getDeadline().toString(), meeting.getString("deadline"));
+        service.processDate(local.getRecordingDate(), facade.getAccountsMap(), facade.getLedger(), facade.getGameTimestamp());
+        JSONArray rows = new JSONArray(bridge.getShareholderAgendas());
+        assertEquals("IDX:BBCA", rows.getJSONObject(0).getString("instrumentId"));
+        assertEquals(100, rows.getJSONObject(0).getLong("entitledShares"));
+        assertEquals("US:BBCA", rows.getJSONObject(1).getString("instrumentId"));
+        assertEquals(7, rows.getJSONObject(1).getLong("entitledShares"));
+        JSONArray projected = new JSONObject(bridge.previewIssuerOwnershipPurchase("IDX:BBCA", "2")).getJSONArray("agendas");
+        assertEquals(1, projected.length());
+        assertEquals(100, projected.getJSONObject(0).getLong("recordedVotes"));
+        assertTrue(projected.getJSONObject(0).isNull("potentialVotes"));
+        var closedDate = local.getDeadline().plusDays(1);
+        service.processDate(closedDate, facade.getAccountsMap(), facade.getLedger(), facade.getGameTimestamp());
+        meeting = new JSONObject(bridge.getIssuerRightsHistory("IDX:BBCA")).getJSONArray("calendar").getJSONObject(0);
+        assertEquals("CLOSED", meeting.getString("status"));
+        assertEquals(100, meeting.getLong("recordedShares"));
+        assertFalse(meeting.getBoolean("canVote"));
+    }
+
+    @Test
+    public void issuerBridgeReturnsScopedDataAndPersistsWatchOptIn() throws Exception {
+        String instrumentId = "IDX:BBCA";
+        var instrument = facade.getCatalog().getById(instrumentId);
+        facade.getPersonalAccount().addPosition(new Position("BBCA", "IDX", Currency.IDR, 100,
+                instrument.getCurrentPrice().getAmount(), instrument.getCurrentPrice().getAmount()));
+        facade.save();
+        var saveFile = facade.getSaveManager().getSaveFile().toPath();
+        byte[] before = Files.readAllBytes(saveFile);
+        assertEquals(100, new JSONObject(bridge.getIssuerOwnership(instrumentId)).getLong("personalShares"));
+        assertEquals(300, new JSONObject(bridge.previewIssuerOwnershipPurchase(instrumentId, "2")).getLong("projectedShares"));
+        assertFalse(new JSONObject(bridge.previewIssuerOwnershipPurchase(instrumentId, "1.5")).getBoolean("success"));
+        assertEquals(instrumentId, new JSONObject(bridge.getIssuerOwnershipHistory(instrumentId)).getString("instrumentId"));
+        assertTrue(new JSONObject(bridge.getIssuerRightsHistory(instrumentId)).getJSONArray("calendar").length() > 0);
+        assertFalse(new JSONObject(bridge.getIssuerWatch(instrumentId)).getBoolean("enabled"));
+        assertArrayEquals(before, Files.readAllBytes(saveFile));
+
+        assertTrue(new JSONObject(bridge.setIssuerWatch(instrumentId, true)).getBoolean("enabled"));
+        assertTrue(facade.load());
+        assertTrue(new JSONObject(bridge.getIssuerWatch(instrumentId)).getBoolean("enabled"));
+        assertFalse(new JSONObject(bridge.getIssuerWatch("IDX:BMRI")).getBoolean("enabled"));
+    }
+
+    @Test
+    public void companyInsolvencyBridgeRejectsMissingFieldsAndReturnsReviewForStaleConfirmation() throws Exception {
+        String companyId = "QA-BRIDGE-PAILIT";
+        var company = facade.foundCompany(companyId, "Usaha QA", "Ritel", Money.of(25_000_000, Currency.IDR));
+        var saveFile = facade.getSaveManager().getSaveFile().toPath();
+        byte[] before = Files.readAllBytes(saveFile);
+        assertFalse(new JSONObject(bridge.submitCompanyInsolvency("{}")).getBoolean("success"));
+        JSONObject review = new JSONObject(bridge.previewCompanyInsolvency(companyId));
+        assertTrue(review.getBoolean("success"));
+        assertFalse(review.getBoolean("eligible"));
+        JSONObject result = new JSONObject(bridge.submitCompanyInsolvency(new JSONObject().put("companyId", companyId)
+                .put("requestId", "BRIDGE-QA").put("version", "stale").toString()));
+        assertFalse(result.getBoolean("success"));
+        assertEquals("REVIEW_REQUIRED", result.getString("status"));
+        assertEquals(review.getString("version"), result.getJSONObject("preview").getString("version"));
+        assertTrue(company.isOperating());
+        assertArrayEquals(before, Files.readAllBytes(saveFile));
+    }
+
+    @Test
     public void calendarReadsAreSharedAndDoNotWriteSave() throws Exception {
         facade.save();
         byte[] before = Files.readAllBytes(new File(testDir, "save_game_v2.json").toPath());
@@ -618,6 +695,40 @@ public class TradingWebBridgeTest {
         assertEquals(days, loaded.getCareerManager().getDaysTraded());
         assertEquals(cash, loaded.getPersonalAccount().getTotalCash(Currency.IDR));
         assertTrue(loaded.reconcileAll());
+    }
+
+    @Test
+    public void ledgerKeepsExactMinorUnitsAndAccountScopeAfterReload() throws Exception {
+        Account personal = facade.getPersonalAccount();
+        Account client = facade.acceptClientMandate("MANDATE-01");
+        String personalId = personal.getId();
+        String clientId = client.getId();
+        var type = com.tradingglobal3d.core.economy.LedgerEntryType.DEPOSIT;
+        long time = facade.getGameTimestamp();
+        facade.getLedger().recordMutation("QA-LEDGER-IDR", personal, type, Money.of(19_385, Currency.IDR), true, time, "IDR");
+        facade.getLedger().recordMutation("QA-LEDGER-USD", personal, type, new Money(new BigDecimal("63.13"), Currency.USD), true, time, "USD");
+        facade.getLedger().recordMutation("QA-LEDGER-DEBIT", personal, com.tradingglobal3d.core.economy.LedgerEntryType.WITHDRAWAL,
+                new Money(new BigDecimal("1.23"), Currency.USD), false, time, "USD debit");
+        JSONArray ledger = new JSONArray(bridge.getLedger(personalId));
+        JSONObject idr = ledger.getJSONObject(ledger.length() - 3);
+        JSONObject usd = ledger.getJSONObject(ledger.length() - 2);
+        JSONObject debit = ledger.getJSONObject(ledger.length() - 1);
+        assertEquals("Rp 19.385", idr.getString("amount"));
+        assertEquals("IDR", idr.getString("currency"));
+        assertEquals("19385", idr.get("amountMinorUnits"));
+        assertEquals("$63.13", usd.getString("amount"));
+        assertEquals("USD", usd.getString("currency"));
+        assertEquals("6313", usd.get("amountMinorUnits"));
+        assertTrue(usd.getBoolean("credit"));
+        assertEquals("123", debit.get("amountMinorUnits"));
+        assertFalse(debit.getBoolean("credit"));
+        JSONArray clientLedger = new JSONArray(bridge.getLedger(clientId));
+        assertTrue(clientLedger.length() > 0);
+        for (int i = 0; i < clientLedger.length(); i++) assertEquals(clientId, clientLedger.getJSONObject(i).getString("accountId"));
+        facade.save();
+        assertTrue(facade.load());
+        assertEquals(ledger.toString(), bridge.getLedger(personalId));
+        assertEquals(clientLedger.toString(), bridge.getLedger(clientId));
     }
 
     @Test

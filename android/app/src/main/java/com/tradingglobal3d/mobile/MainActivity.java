@@ -24,12 +24,13 @@ public class MainActivity extends Activity {
     private android.widget.FrameLayout content;
     private android.widget.LinearLayout nativeCalendarLayer;
     private NativeCalendarView nativeCalendar;
+    private android.view.View calendarReportOpener;
     private boolean calendarComparison, calendarReading, resumed;
     private String calendarSignature;
     private final android.os.Handler calendarUi = new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable calendarTick = new Runnable() { @Override public void run() {
         NativeCalendarView target = nativeCalendar;
-        if (target == null || !resumed) return;
+        if (!calendarShowing() || !resumed) return;
         bridge.beginClockSync(true);
         if (!calendarReading) {
             calendarReading = true;
@@ -278,7 +279,7 @@ public class MainActivity extends Activity {
         GameRuntime.foreground = true;
         if (runtime != null) runtime.notifications.schedule();
         if (bridge != null) bridge.beginClockSync(true);
-        if (nativeCalendar != null) { calendarSignature = null; calendarUi.post(calendarTick); }
+        if (calendarShowing()) { calendarSignature = null; calendarUi.post(calendarTick); }
         showSaveFailure();
     }
 
@@ -339,9 +340,22 @@ public class MainActivity extends Activity {
 
     boolean hasNativeCalendar() { return calendarComparison; }
 
+    private boolean calendarShowing() {
+        return nativeCalendarLayer != null && nativeCalendarLayer.getVisibility() == android.view.View.VISIBLE;
+    }
+
     void openNativeCalendar() {
         runOnUiThread(() -> {
-            if (!calendarComparison || nativeCalendar != null || isFinishing()) return;
+            if (!calendarComparison || calendarShowing() || isFinishing()) return;
+            if (nativeCalendar != null) {
+                nativeCalendarLayer.setVisibility(android.view.View.VISIBLE);
+                webView.setVisibility(android.view.View.INVISIBLE);
+                if (calendarReportOpener != null && calendarReportOpener.isAttachedToWindow()) calendarReportOpener.requestFocus();
+                calendarSignature = null;
+                calendarUi.removeCallbacks(calendarTick);
+                calendarUi.post(calendarTick);
+                return;
+            }
             nativeCalendarLayer = new android.widget.LinearLayout(this);
             nativeCalendarLayer.setOrientation(android.widget.LinearLayout.VERTICAL);
             nativeCalendarLayer.setBackgroundColor(0xff0f1716);
@@ -362,14 +376,20 @@ public class MainActivity extends Activity {
     private void closeNativeCalendar(String destination) {
         if (nativeCalendar == null) return;
         calendarUi.removeCallbacks(calendarTick);
-        nativeCalendar = null;
-        content.removeView(nativeCalendarLayer); nativeCalendarLayer = null;
+        if (destination.startsWith("EARNINGS:")) {
+            calendarReportOpener = nativeCalendar.findFocus();
+            nativeCalendarLayer.setVisibility(android.view.View.GONE);
+        } else {
+            calendarReportOpener = null;
+            nativeCalendar = null;
+            content.removeView(nativeCalendarLayer); nativeCalendarLayer = null;
+        }
         webView.setVisibility(android.view.View.VISIBLE);
         webView.evaluateJavascript("window.finishNativeCalendar?.(" + org.json.JSONObject.quote(destination) + ")", null);
     }
 
     private void handleBack() {
-        if (nativeCalendar != null) { closeNativeCalendar("BACK"); return; }
+        if (calendarShowing()) { closeNativeCalendar("BACK"); return; }
         if (webView == null) { finish(); return; }
         webView.evaluateJavascript("Boolean(window.closeActiveLayer && window.closeActiveLayer())", handled -> {
             if ("true".equals(handled)) return;

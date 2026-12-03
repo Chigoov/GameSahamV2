@@ -27,7 +27,8 @@ public class ClockNewsOrderCriticalSequenceTest {
     }
     private void time(TradingFacade g, long now) { g.setRealTimeClock(Clock.fixed(Instant.ofEpochMilli(now), ZoneOffset.UTC)); }
     private JSONObject article(TradingFacade g) throws Exception {
-        JSONArray news = new JSONArray(g.getNewsFeedJson());
+        // NEWS-02 remains part of the sentiment engine, while the public feed projects the frozen quarterly report.
+        JSONArray news = g.getResearchService().getNewsFeed(g.getGameTimestamp());
         for (int i=0;i<news.length();i++) if (news.getJSONObject(i).getString("id").equals("NEWS-02")) return news.getJSONObject(i);
         throw new AssertionError("missing news");
     }

@@ -35,7 +35,8 @@ public final class LoanContract {
         ACTIVE,
         OVERDUE,
         PAID_OFF,
-        RESTRUCTURED
+        RESTRUCTURED,
+        INSOLVENT_CLOSED
     }
 
     private final String id;
@@ -184,7 +185,24 @@ public final class LoanContract {
     public Money getAccruedInterest() { return accruedInterest; }
     public Money getAccruedPenalty() { return accruedPenalty; }
     public LoanStatus getStatus() { return status; }
-    public boolean isClosed() { return status == LoanStatus.PAID_OFF; }
+    public boolean isClosed() { return status == LoanStatus.PAID_OFF || status == LoanStatus.INSOLVENT_CLOSED; }
+
+    public synchronized void settleUnsecuredInsolvency(Money paid) {
+        if (isClosed() || collateralId != null || !"LOAN-CORP-01".equals(productId)
+                || paid.isNegative() || getTotalPayoffAmount().isLessThan(paid))
+            throw new IllegalStateException("Pembayaran klaim pailit tidak sah");
+        Money penalty = paid.isLessThan(accruedPenalty) ? paid : accruedPenalty;
+        Money remaining = paid.subtract(penalty);
+        Money interest = remaining.isLessThan(accruedInterest) ? remaining : accruedInterest;
+        Money principal = remaining.subtract(interest);
+        allocatePayment(penalty, 0);
+        allocatePayment(interest, 1);
+        allocatePayment(principal, 2);
+        accruedPenalty = accruedPenalty.subtract(penalty);
+        accruedInterest = accruedInterest.subtract(interest);
+        remainingPrincipal = remainingPrincipal.subtract(principal);
+        status = getTotalPayoffAmount().isZero() ? LoanStatus.PAID_OFF : LoanStatus.INSOLVENT_CLOSED;
+    }
 
     public Money getTotalPayoffAmount() {
         return remainingPrincipal.add(accruedInterest).add(accruedPenalty);
@@ -206,6 +224,25 @@ public final class LoanContract {
         for (Installment installment : schedule) rows.put(installment.json());
         return rows;
     }
+
+    public record DueBalance(Money amount, Long oldestDueAt, boolean datesVerified) {}
+
+    public synchronized DueBalance getDueBalance(long asOf) {
+        Money total = Money.zero(Currency.IDR);
+        Long oldest = null;
+        long currentDay = day(asOf);
+        for (Installment row : schedule) {
+            if (row.dueDay > currentDay) break;
+            Money remaining = row.principalDue.subtract(row.principalPaid)
+                    .add(row.interestDue.subtract(row.interestPaid))
+                    .add(row.penaltyDue.subtract(row.penaltyPaid));
+            if (!remaining.isPositive()) continue;
+            if (oldest == null) oldest = LocalDate.ofEpochDay(row.dueDay).atStartOfDay()
+                    .toInstant(JAKARTA).toEpochMilli();
+            total = total.add(remaining);
+        }
+        return new DueBalance(total, oldest, !legacyScheduleMigration && !legacyAnchorUnresolved);
+    }
     public Money getOverduePrincipal() { return overduePrincipal(lastAccrualDay); }
     private Money overduePrincipal(long currentDay) {
         Money overdue = Money.zero(Currency.IDR);
@@ -223,6 +260,7 @@ public final class LoanContract {
     }
     private void refreshStatus() {
         remainingDays = (int) Math.max(0, schedule.get(schedule.size() - 1).dueDay - lastAccrualDay);
+        if (status == LoanStatus.INSOLVENT_CLOSED) return;
         status = getTotalPayoffAmount().isZero() ? LoanStatus.PAID_OFF
                 : getOverduePrincipal().isPositive() ? LoanStatus.OVERDUE : LoanStatus.ACTIVE;
     }
@@ -490,7 +528,9 @@ public final class LoanContract {
                 || !origP.isPositive() || (tenor != 7 && tenor != 14 && tenor != 30)
                 || contract.remainingPrincipal.isNegative() || contract.remainingPrincipal.compareTo(origP) > 0
                 || contract.remainingDays < 0 || contract.accruedInterest.isNegative() || contract.accruedPenalty.isNegative()
-                || (contract.status == LoanStatus.PAID_OFF && !contract.getTotalPayoffAmount().isZero()))
+                || (contract.status == LoanStatus.PAID_OFF && !contract.getTotalPayoffAmount().isZero())
+                || (contract.status == LoanStatus.INSOLVENT_CLOSED && (!pId.equals("LOAN-CORP-01")
+                        || !contract.getTotalPayoffAmount().isPositive() || !obj.isNull("collateralId"))))
             throw new IllegalArgumentException("State pinjaman tidak valid");
         JSONObject receipts = obj.optJSONObject("paymentReceipts");
         if (receipts != null) {

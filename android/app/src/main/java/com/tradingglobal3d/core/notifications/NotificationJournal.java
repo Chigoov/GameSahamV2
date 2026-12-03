@@ -8,7 +8,7 @@ import java.time.ZoneOffset;
 import java.util.HashSet;
 import java.util.Set;
 
-/** Separate delivery checkpoint; never part of the player's economic save. */
+/** Deduplicates notifications for native delivery or an in-game inbox. */
 public final class NotificationJournal {
     public static final long ORDINARY_INTERVAL_MS = 30 * 60_000L;
     private JSONObject state;
@@ -65,7 +65,9 @@ public final class NotificationJournal {
             String signature = event.getString("revision") + ":" + active;
             seen.put(id, signature);
             if (reminder && active) activeReminders.add(id);
-            if (!active || signature.equals(oldSeen.optString(id)) || (baseline && !reminder)) continue;
+            boolean unchangedSinceOptIn = !oldSeen.has(id) && event.has("initialRevision")
+                    && event.getString("revision").equals(event.getString("initialRevision"));
+            if (!active || unchangedSinceOptIn || signature.equals(oldSeen.optString(id)) || (baseline && !reminder)) continue;
             event.put("receivedAt", now);
             JSONArray history = state.getJSONArray("history");
             history.put(event);

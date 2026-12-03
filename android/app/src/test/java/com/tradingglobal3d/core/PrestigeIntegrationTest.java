@@ -86,15 +86,54 @@ public class PrestigeIntegrationTest {
     @Test
     public void retryWithSameRequestIdReturnsConsistentReceipt() throws Exception {
         TradingFacade game = game();
-        // Kita tidak bisa menguji prestige sukses tanpa rank PM, tapi kita bisa
-        // memverifikasi bahwa retry dengan requestId yang sudah terpakai untuk runId berbeda ditolak
+        var career = game.getCareerManager();
+        career.restoreState(career.exportState().put("rank", "PORTFOLIO_MANAGER"));
+        for (int day = 1; day < 21; day++) game.getPlayerProfileManager().incrementDaysPlayed();
+        assertTrue(game.getPrestigeStatus().getBoolean("eligible"));
         String runId = game.getPrestigeStatus().getString("runId");
-        try {
-            game.confirmPrestige("REQ-RETRY", runId);
-            // Jika berhasil (unlikely karena blockers), test retry
-        } catch (IllegalStateException e) {
-            // Expected: blockers mencegah prestige
-            assertTrue(e.getMessage().length() > 0);
-        }
+        SaveManager saves = game.getSaveManager();
+        var denied = new java.util.concurrent.atomic.AtomicBoolean();
+        var bridge = new com.tradingglobal3d.mobile.TradingWebBridge(game);
+        saves.setWriteAuthority(() -> runId.equals(game.getRunId()) || !denied.compareAndSet(false, true));
+        String request = new JSONObject().put("requestId", "REQ-RETRY").put("runId", runId).toString();
+        JSONObject failed = new JSONObject(bridge.confirmPrestige(request));
+        assertTrue(failed.toString(), denied.get());
+        assertFalse(failed.toString(), failed.getBoolean("success"));
+        assertTrue(failed.getString("message").contains("perjalanan lama"));
+        assertEquals(runId, game.getRunId());
+        assertEquals(0, game.getPlayerProfileManager().getPrestigeCount());
+        Path backup = saves.getSaveFile().toPath().resolveSibling("prestige-backups").resolve("REQ-RETRY.json");
+        byte[] original = Files.readAllBytes(backup);
+        assertArrayEquals(original, Files.readAllBytes(saves.getSaveFile().toPath()));
+        String name = "QA Simpan Antara Percobaan";
+        bridge.updatePlayerProfile(new JSONObject().put("playerName", name).toString());
+        JSONObject deposit = new JSONObject(bridge.openTimeDeposit(new JSONObject()
+                .put("productId", "DEP-BCA-1M").put("amount", "10000000").toString()));
+        assertTrue(deposit.toString(), deposit.getBoolean("success"));
+        game.save();
+        String account = game.getPersonalAccount().getId();
+        String deposits = bridge.getActiveTimeDeposits();
+        String ledger = bridge.getLedger(account);
+        JSONObject cash = new JSONObject(bridge.getPortfolio(account)).getJSONObject("cash");
+        denied.set(false);
+        JSONObject retryFailure = new JSONObject(bridge.confirmPrestige(request));
+        assertTrue(denied.get());
+        assertFalse(retryFailure.toString(), retryFailure.getBoolean("success"));
+        assertEquals(runId, game.getRunId());
+        assertEquals(0, game.getPlayerProfileManager().getPrestigeCount());
+        TradingFacade cold = new TradingFacade(SaveManager.forDirectory(saves.getSaveFile().getParentFile()));
+        cold.setCatalog(InstrumentCatalog.fromJsonString(Files.readString(Paths.get("src/main/assets/data/market_universe.json"))));
+        assertTrue(cold.load());
+        var reopened = new com.tradingglobal3d.mobile.TradingWebBridge(cold);
+        assertEquals(name, new JSONObject(reopened.getPlayerProfile()).getString("playerName"));
+        assertEquals(deposits, reopened.getActiveTimeDeposits());
+        assertTrue(new org.json.JSONArray(ledger).similar(new org.json.JSONArray(reopened.getLedger(account))));
+        assertTrue(cash.similar(new JSONObject(reopened.getPortfolio(account)).getJSONObject("cash")));
+        JSONObject receipt = new JSONObject(bridge.confirmPrestige(request));
+        assertTrue(receipt.toString(), receipt.getBoolean("success"));
+        assertNotEquals(runId, game.getRunId());
+        assertTrue(new JSONObject(bridge.confirmPrestige(request)).similar(receipt));
+        assertEquals(1, game.getPlayerProfileManager().getPrestigeCount());
+        assertArrayEquals(original, Files.readAllBytes(backup));
     }
 }

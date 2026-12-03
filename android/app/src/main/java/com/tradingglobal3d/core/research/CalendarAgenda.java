@@ -18,8 +18,14 @@ public final class CalendarAgenda {
 
     public static JSONObject create(long timestamp, String runId, List<IpoOffering> offerings,
                                     List<CalendarEvent> calendar, JSONArray deposits) throws JSONException {
+        return create(timestamp, runId, offerings, calendar, deposits, null);
+    }
+
+    public static JSONObject create(long timestamp, String runId, List<IpoOffering> offerings,
+                                    List<CalendarEvent> calendar, JSONArray deposits, JSONObject earnings) throws JSONException {
         LocalDate today = Instant.ofEpochMilli(timestamp).atZone(WIB).toLocalDate();
         List<JSONObject> events = new ArrayList<>();
+        if (earnings != null) events.add(earnings);
         for (IpoOffering ipo : offerings) {
             boolean listed = ipo.isDistributed() && !ipo.getListingDate().isAfter(today);
             boolean canSubscribe = !ipo.isAllotted() && ipo.isOfferingPeriod(today);

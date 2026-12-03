@@ -817,9 +817,57 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String getIssuerOwnershipHistory(String instrumentId) {
+        try { return facade.getIssuerOwnershipHistory(instrumentId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String getIssuerHolderProfile(String instrumentId, String holderId) {
+        try { return facade.getIssuerHolderProfile(instrumentId, holderId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String getIssuerWatch(String instrumentId) {
+        try { return facade.getIssuerWatch(instrumentId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String setIssuerWatch(String instrumentId, boolean enabled) {
+        try { return facade.setIssuerWatch(instrumentId, enabled).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String previewIssuerOwnershipPurchase(String instrumentId, String lots) {
+        try { return facade.previewIssuerOwnershipPurchase(instrumentId, Long.parseLong(lots)).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String getIssuerRightsHistory(String instrumentId) {
+        try { return facade.getIssuerRightsHistory(instrumentId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
     public String getIssuerFundamentals(String instrumentId) {
         try {
             return facade.getIssuerFundamentals(instrumentId).toString();
+        } catch (Exception error) {
+            return bridgeError(error);
+        }
+    }
+
+    @JavascriptInterface
+    public String getIssuerEarningsRelease(String instrumentId, String releaseId) {
+        try {
+            synchronized (facade) {
+                if (clockSyncPending) return "{\"success\":false,\"code\":\"TEMPORARY\"}";
+                return facade.getIssuerEarningsRelease(instrumentId, releaseId).toString();
+            }
         } catch (Exception error) {
             return bridgeError(error);
         }
@@ -1194,6 +1242,21 @@ public final class TradingWebBridge {
     public String getCompanyOperationsReports(String companyId) {
         try { return facade.getCompanyOperationsReports(companyId).toString(); }
         catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String previewCompanyInsolvency(String companyId) {
+        try { return facade.previewCompanyInsolvency(companyId).toString(); }
+        catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
+    public String submitCompanyInsolvency(String jsonRequest) {
+        try {
+            JSONObject request = new JSONObject(jsonRequest);
+            return facade.submitCompanyInsolvency(request.getString("companyId"), request.getString("requestId"),
+                    request.getString("version")).toString();
+        } catch (Exception error) { return bridgeError(error); }
     }
 
     @JavascriptInterface
@@ -1837,7 +1900,7 @@ public final class TradingWebBridge {
                 return com.tradingglobal3d.core.research.CalendarAgenda.create(facade.getGameTimestamp(), facade.getRunId(),
                         facade.getGameMode() == com.tradingglobal3d.core.model.GameMode.HISTORICAL_REPLAY
                                 ? java.util.List.of() : facade.getCorporateService().getIpoOfferings(),
-                        facade.getCalendar(), facade.getActiveTimeDeposits()).toString();
+                        facade.getCalendarForDisplay(), facade.getActiveTimeDeposits(), facade.getEarningsAgenda()).toString();
             }
         } catch (Exception error) { return bridgeError(error); }
     }
@@ -1946,13 +2009,13 @@ public final class TradingWebBridge {
                 result.put(new JSONObject()
                         .put("id", a.getId())
                         .put("ticker", a.getTicker())
+                        .put("instrumentId", a.getInstrumentId())
                         .put("title", a.getTitle())
                         .put("resolutionText", a.getResolutionText())
                         .put("recordingDate", a.getRecordingDate().toString())
                         .put("deadline", a.getDeadline().toString()).put("isClosed", a.isClosed())
                         .put("entitledShares", a.getEntitledShares(accountId)).put("result", a.getResult()).put("consequence", a.getConsequence())
-                        .put("canVote", a.isRecorded() && !a.isClosed() && !a.hasVoted(accountId) && a.getEntitledShares(accountId) > 0
-                                && !facade.getClock().getCurrentDate().isAfter(a.getDeadline()))
+                        .put("canVote", a.canVote(accountId, facade.getClock().getCurrentDate()))
                         .put("votesFor", a.getTotalVotesFor())
                         .put("votesAgainst", a.getTotalVotesAgainst())
                         .put("votesAbstain", a.getTotalVotesAbstain())
@@ -1960,6 +2023,16 @@ public final class TradingWebBridge {
             }
             return result.toString();
         } catch (Exception error) { return "[]"; }
+    }
+
+    @JavascriptInterface
+    public String submitShareholderProposal(String jsonRequest) {
+        try {
+            JSONObject request = new JSONObject(jsonRequest);
+            return facade.submitShareholderProposal(request.getString("instrumentId"), request.getString("kind"),
+                    request.getString("requestId"), request.getString("title").trim(),
+                    request.getString("resolution").trim()).toString();
+        } catch (Exception error) { return bridgeError(error); }
     }
 
     @JavascriptInterface
@@ -2145,7 +2218,12 @@ public final class TradingWebBridge {
             result.put("tierTitle", tier.getTitle());
             result.put("expiresAt", rs.getSubscriptionExpiresAt());
 
-            JSONArray news = new JSONArray(facade.getNewsFeedJson());
+            JSONArray news;
+            JSONObject earnings;
+            synchronized (facade) {
+                news = new JSONArray(facade.getNewsFeedJson());
+                earnings = facade.getEarningsAgenda();
+            }
             result.put("news", news);
 
             JSONArray analysts = new JSONArray();
@@ -2164,7 +2242,7 @@ public final class TradingWebBridge {
             result.put("analysts", analysts);
 
             JSONArray calendar = new JSONArray();
-            for (com.tradingglobal3d.core.research.CalendarEvent e : facade.getCalendar()) {
+            for (com.tradingglobal3d.core.research.CalendarEvent e : facade.getCalendarForDisplay()) {
                 calendar.put(new JSONObject()
                         .put("id", e.getId())
                         .put("date", e.getDate().toString())
@@ -2174,6 +2252,8 @@ public final class TradingWebBridge {
                         .put("relatedTicker", e.getRelatedTicker() != null ? e.getRelatedTicker() : JSONObject.NULL)
                         .put("details", e.getDetails()));
             }
+            if (earnings != null) calendar.put(earnings.put("date", earnings.getString("startDate"))
+                    .put("category", "EARNINGS_RELEASE").put("categoryLabel", "Laporan Keuangan (Earnings)").put("relatedTicker", "BBCA"));
             result.put("calendar", calendar);
             return result.toString();
         } catch (Exception error) {
@@ -2402,6 +2482,7 @@ public final class TradingWebBridge {
                 result.put(new JSONObject().put("accountId", entry.getAccountId()).put("accountName", account.getName()).put("id", entry.getId())
                         .put("requestId", entry.getRequestId()).put("timestamp", entry.getTimestamp())
                         .put("type", entry.getType().name()).put("amount", entry.getAmount().format())
+                        .put("amountMinorUnits", entry.getAmount().getAmount().unscaledValue().toString())
                         .put("currency", entry.getAmount().getCurrency().name())
                         .put("credit", entry.isCredit()).put("balanceAfter", entry.getBalanceAfter().format())
                         .put("description", entry.getDescription()));

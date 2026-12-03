@@ -44,6 +44,8 @@ public final class OperatingCompany {
     private int morale; // 0 - 100
     private boolean supplyChainCrisisActive;
     private Money payrollArrears = Money.zero(Currency.IDR);
+    private Money payrollArrearsWithoutDueDate = Money.zero(Currency.IDR);
+    private final NavigableMap<Long, Money> payrollArrearsByDueDate = new TreeMap<>();
     private long lastOperationsDay = Long.MIN_VALUE;
     private Money lastRevenue = Money.zero(Currency.IDR);
     private Money lastOperatingCost = Money.zero(Currency.IDR);
@@ -53,6 +55,7 @@ public final class OperatingCompany {
     private long staffVersion;
     private final JSONArray policyHistory = new JSONArray();
     private final Map<Long, Money[]> operationalReports = new LinkedHashMap<>();
+    private JSONObject insolvency;
 
     public OperatingCompany(String id, String name, String sector, String accountId, int level) {
         this.id = Objects.requireNonNull(id);
@@ -130,7 +133,77 @@ public final class OperatingCompany {
     public Money getPayrollArrears() { return payrollArrears; }
     public long getLastOperationsDay() { return lastOperationsDay; }
 
-    void setPayrollArrears(Money amount) { payrollArrears = amount; }
+    public boolean isOperating() { return insolvency == null; }
+    public boolean isClosedByInsolvency() { return insolvency != null && "CLOSED".equals(insolvency.optString("status")); }
+
+    public JSONObject getInsolvency() throws JSONException {
+        return insolvency == null ? null : new JSONObject(insolvency.toString());
+    }
+
+    public void recordInsolvency(JSONObject receipt) throws JSONException {
+        if (!isOperating()) throw new IllegalStateException("Pengajuan pailit sudah tercatat");
+        long acceptedAt = receipt.getLong("acceptedAt");
+        long startsAt = receipt.getLong("startsAt");
+        long nextMidnight = java.time.Instant.ofEpochMilli(acceptedAt).atOffset(java.time.ZoneOffset.ofHours(7))
+                .toLocalDate().plusDays(1).atStartOfDay().toInstant(java.time.ZoneOffset.ofHours(7)).toEpochMilli();
+        if (!id.equals(receipt.getString("companyId")) || receipt.getString("requestId").trim().isEmpty()
+                || receipt.getString("version").trim().isEmpty() || acceptedAt < 0 || startsAt != nextMidnight
+                || !"IN_SETTLEMENT".equals(receipt.getString("status")))
+            throw new IllegalArgumentException("Bukti pengajuan pailit tidak sah");
+        insolvency = new JSONObject(receipt.toString());
+    }
+
+    void closeInsolvency(JSONObject outcome) throws JSONException {
+        if (insolvency == null || isClosedByInsolvency() || outcome.getLong("closedAt") < insolvency.getLong("startsAt"))
+            throw new IllegalStateException("Penutupan usaha tidak sah");
+        insolvency = new JSONObject(insolvency.toString()).put("status", "CLOSED").put("outcome", outcome);
+    }
+
+    public void recordInsolvencyRealization(JSONObject realization) throws JSONException {
+        if (isOperating() || isClosedByInsolvency())
+            throw new IllegalStateException("Usaha tidak sedang dalam penyelesaian pailit");
+        JSONArray realizations = insolvency.optJSONArray("realizations");
+        if (realizations == null) {
+            realizations = new JSONArray();
+            insolvency.put("realizations", realizations);
+        }
+        realizations.put(new JSONObject(realization.toString()));
+    }
+
+    public boolean hasPayrollArrearsWithoutDueDate() {
+        return payrollArrearsWithoutDueDate.isPositive();
+    }
+
+    public Long getOldestVerifiedPayrollDueAt() {
+        return payrollArrearsByDueDate.isEmpty() ? null : payrollArrearsByDueDate.firstKey();
+    }
+
+    void accruePayroll(Money amount, long dueAt) {
+        if (amount.isNegative()) throw new IllegalArgumentException("Akrual gaji tidak boleh negatif");
+        if (amount.isZero()) return;
+        payrollArrears = payrollArrears.add(amount);
+        payrollArrearsByDueDate.merge(dueAt, amount, Money::add);
+    }
+
+    void applyPayrollPayment(Money payment) {
+        if (payment.isNegative() || payrollArrears.isLessThan(payment))
+            throw new IllegalArgumentException("Pembayaran gaji di luar saldo tunggakan");
+        // Saldo dari save lama mendahului akrual yang dicatat setelah pembaruan.
+        Money legacyPayment = payment.isLessThan(payrollArrearsWithoutDueDate)
+                ? payment : payrollArrearsWithoutDueDate;
+        payrollArrearsWithoutDueDate = payrollArrearsWithoutDueDate.subtract(legacyPayment);
+        Money remaining = payment.subtract(legacyPayment);
+        while (remaining.isPositive()) {
+            Map.Entry<Long, Money> oldest = payrollArrearsByDueDate.firstEntry();
+            if (remaining.isLessThan(oldest.getValue())) {
+                payrollArrearsByDueDate.put(oldest.getKey(), oldest.getValue().subtract(remaining));
+                break;
+            }
+            remaining = remaining.subtract(oldest.getValue());
+            payrollArrearsByDueDate.pollFirstEntry();
+        }
+        payrollArrears = payrollArrears.subtract(payment);
+    }
     void completeOperations(long day, Money revenue, Money operatingCost, Money payrollPaid) {
         lastOperationsDay = day;
         lastRevenue = revenue;
@@ -258,6 +331,7 @@ public final class OperatingCompany {
         obj.put("supplyChainCrisisActive", supplyChainCrisisActive);
         obj.put("sectorModel", getSectorModel());
         obj.put("payrollArrears", payrollArrears.getAmount().toPlainString());
+        if (insolvency != null) obj.put("insolvency", getInsolvency());
         obj.put("lastOperationsDay", lastOperationsDay);
         obj.put("lastRevenue", lastRevenue.getAmount().toPlainString());
         obj.put("lastOperatingCost", lastOperatingCost.getAmount().toPlainString());
@@ -282,6 +356,12 @@ public final class OperatingCompany {
         obj.put("staffReceipts", new JSONObject(staffReceipts));
         obj.put("policyHistory", new JSONArray(policyHistory.toString()));
         obj.put("operationalReports", getOperationsReportsJson());
+        JSONArray dueDates = new JSONArray();
+        for (Map.Entry<Long, Money> arrear : payrollArrearsByDueDate.entrySet()) {
+            dueDates.put(new JSONObject().put("dueAt", arrear.getKey())
+                    .put("amount", arrear.getValue().getAmount().toPlainString()));
+        }
+        obj.put("payrollArrearsByDueDate", dueDates);
         return obj;
     }
 
@@ -323,6 +403,28 @@ public final class OperatingCompany {
         comp.supplyChainCrisisActive = obj.optBoolean("supplyChainCrisisActive", false);
         comp.payrollArrears = new Money(new BigDecimal(obj.optString("payrollArrears", "0")), Currency.IDR);
         if (comp.payrollArrears.isNegative()) throw new IllegalArgumentException("Tunggakan gaji tidak boleh negatif");
+        if (obj.has("insolvency")) {
+            JSONObject saved = new JSONObject(obj.getJSONObject("insolvency").toString());
+            if ("CLOSED".equals(saved.getString("status"))) {
+                JSONObject outcome = saved.getJSONObject("outcome");
+                saved.remove("outcome");
+                comp.recordInsolvency(saved.put("status", "IN_SETTLEMENT"));
+                comp.closeInsolvency(outcome);
+            } else comp.recordInsolvency(saved);
+        }
+        comp.payrollArrearsWithoutDueDate = comp.payrollArrears;
+        if (obj.has("payrollArrearsByDueDate")) {
+            JSONArray dueDates = obj.getJSONArray("payrollArrearsByDueDate");
+            for (int i = 0; i < dueDates.length(); i++) {
+                JSONObject entry = dueDates.getJSONObject(i);
+                Money amount = new Money(new BigDecimal(entry.getString("amount")), Currency.IDR);
+                if (!amount.isPositive() || comp.payrollArrearsWithoutDueDate.isLessThan(amount)
+                        || comp.payrollArrearsByDueDate.putIfAbsent(entry.getLong("dueAt"), amount) != null) {
+                    throw new IllegalArgumentException("Rincian umur tunggakan gaji tidak valid");
+                }
+                comp.payrollArrearsWithoutDueDate = comp.payrollArrearsWithoutDueDate.subtract(amount);
+            }
+        }
         comp.lastOperationsDay = obj.optLong("lastOperationsDay", Long.MIN_VALUE);
         comp.lastRevenue = new Money(new BigDecimal(obj.optString("lastRevenue", "0")), Currency.IDR);
         comp.lastOperatingCost = new Money(new BigDecimal(obj.optString("lastOperatingCost", "0")), Currency.IDR);

@@ -35,7 +35,7 @@ public final class NativeCalendarView extends LinearLayout {
     private String daysSignature;
     private JSONObject snapshot;
     private String category="ALL";
-    private int dayOffset;
+    private LocalDate selectedDate;
     private boolean showAll;
     private String refreshError;
 
@@ -50,7 +50,10 @@ public final class NativeCalendarView extends LinearLayout {
         days=row(); addView(scroll(days));
         for(int offset=-1;offset<=4;offset++) {
             final int selected=offset;
-            days.addView(button("",()->{dayOffset=selected;render();}));
+            days.addView(button("",()->{
+                if (snapshot != null) selectedDate = LocalDate.parse(snapshot.optString("today")).plusDays(selected);
+                render();
+            }));
         }
         categories=row(); addView(scroll(categories));
         String[][] labels={{"ALL","Semua"},{"IPO","IPO"},{"DIV","Dividen"},{"DEP","Bank"},{"EARN","Laporan"},{"MACRO","Makro"}};
@@ -78,6 +81,7 @@ public final class NativeCalendarView extends LinearLayout {
         if(snapshot==null) return;
         try {
             LocalDate today=LocalDate.parse(snapshot.getString("today"));
+            if (selectedDate == null) selectedDate = today;
             byDay.setSelected(!showAll); allDays.setSelected(showAll); tint(byDay); tint(allDays);
             days.setVisibility(showAll?GONE:VISIBLE);
             String nextDaysSignature=today+category;
@@ -92,13 +96,13 @@ public final class NativeCalendarView extends LinearLayout {
                     if(!text.contentEquals(day.getText())) day.setText(text);
                     day.setContentDescription(label+", "+date.format(dates)+(hasEvent?", ada agenda":", tidak ada agenda"));
                 }
-                day.setSelected(offset==dayOffset); tint(day);
+                day.setSelected(today.plusDays(offset).equals(selectedDate)); tint(day);
             }
             daysSignature=nextDaysSignature;
             for(int i=0;i<categories.getChildCount();i++) {
                 Button b=(Button)categories.getChildAt(i);b.setSelected(category.equals(b.getTag()));tint(b);
             }
-            LocalDate selected=today.plusDays(dayOffset);
+            LocalDate selected=selectedDate;
             dateTitle.setText(showAll?"Seluruh agenda · urut tanggal":"Agenda · "+selected.format(dates));
             adapter.events=CalendarAgenda.select(snapshot,showAll?null:selected.toString(),category);
             adapter.date=showAll?null:selected.toString();adapter.today=today.toString();
@@ -132,7 +136,12 @@ public final class NativeCalendarView extends LinearLayout {
             Button button=(Button)card.getChildAt(3);
             String destination=event.optString("action");button.setVisibility(destination.isEmpty()?GONE:VISIBLE);
             button.setText(destination.equals("IPO")&&date!=null&&!date.equals(today)?"Lihat IPO":event.optString("actionLabel"));
-            button.setOnClickListener(v->action.accept(destination));
+            button.setOnClickListener(v->{
+                if ("EARNINGS".equals(destination)) {
+                    button.requestFocus();
+                    action.accept("EARNINGS:" + event.optString("releaseId"));
+                } else action.accept(destination);
+            });
             return card;
         }
     }

@@ -110,7 +110,7 @@ public class ResearchNewsTerminalTest {
     public void testTerminalSubscriptionEntitlementAndBilling() {
         ResearchService service = facade.getResearchService();
         Account personal = facade.getPersonalAccount();
-        long now = System.currentTimeMillis();
+        long now = facade.getClock().getGameTimestamp();
 
         // 1. Awalnya pemain berada di tier BASIC
         assertEquals(TerminalTier.BASIC, service.getCurrentTier());
@@ -137,9 +137,9 @@ public class ResearchNewsTerminalTest {
         // Kas USD terpotong $250.000 menjadi $250.000
         assertEquals(Money.of(250_000.0, Currency.USD), personal.getTotalCash(Currency.USD));
 
-        // 4. Uji Kedaluwarsa Langganan (setelah 31 hari ke masa depan)
-        long after31Days = now + ResearchService.THIRTY_DAYS_MS + 86400_000L;
-        assertFalse("Akses PRO harus terkunci saat masa langganan kedaluwarsa", service.hasAccess(TerminalTier.PRO, after31Days));
+        long expiresAt = now + ResearchService.THIRTY_DAYS_MS;
+        assertTrue("Akses PRO berlaku sampai akhir masa langganan", service.hasAccess(TerminalTier.PRO, expiresAt - 1));
+        assertFalse("Akses PRO harus terkunci saat masa langganan kedaluwarsa", service.hasAccess(TerminalTier.PRO, expiresAt));
         assertEquals(TerminalTier.BASIC, service.getCurrentTier());
 
         assertTrue(facade.reconcileAll());

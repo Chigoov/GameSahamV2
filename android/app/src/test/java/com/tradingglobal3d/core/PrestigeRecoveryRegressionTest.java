@@ -32,8 +32,12 @@ public class PrestigeRecoveryRegressionTest {
         assertArrayEquals(original, Files.readAllBytes(Paths.get(backup)));
         assertArrayEquals(original, Files.readAllBytes(saves.getSaveFile().toPath()));
         saves.save(state(2));
-        assertEquals(backup, saves.createPrestigeBackup("REQUEST_1"));
+        byte[] updated = Files.readAllBytes(saves.getSaveFile().toPath());
+        String retry = saves.createPrestigeBackup("REQUEST_1");
+        assertNotEquals(backup, retry);
+        assertArrayEquals(updated, Files.readAllBytes(Paths.get(retry)));
         assertArrayEquals(original, Files.readAllBytes(Paths.get(backup)));
+        assertEquals(LocalDate.of(2026, 10, 22), saves.restorePrestigeBackup(retry).getGameDate());
         SaveState restored = saves.restorePrestigeBackup(backup);
         assertEquals(LocalDate.of(2026, 10, 20), restored.getGameDate());
         assertEquals(restored.toJsonString(), saves.load().getState().toJsonString());
@@ -68,6 +72,28 @@ public class PrestigeRecoveryRegressionTest {
         try { saves.createPrestigeBackup("NEW"); fail(); } catch (Exception expected) { }
         assertEquals("corrupt-primary", new String(Files.readAllBytes(saves.getSaveFile().toPath()), StandardCharsets.UTF_8));
         assertFalse(Files.exists(base.toPath().resolve("prestige-backups/NEW.json")));
+    }
+    @Test public void deniedPrestigeRestorePreservesBothBackupsAndRetryRestoresExactBytes() throws Exception {
+        SaveManager saves = SaveManager.forDirectory(temporary.newFolder());
+        saves.save(state(0));
+        Path prestige = Path.of(saves.createPrestigeBackup("RETRY"));
+        byte[] original = Files.readAllBytes(prestige);
+        saves.save(state(1));
+        saves.save(state(2));
+        Path primary = saves.getSaveFile().toPath();
+        Path ordinary = saves.getBackupFile().toPath();
+        byte[] current = Files.readAllBytes(primary);
+        byte[] fallback = Files.readAllBytes(ordinary);
+        saves.setWriteAuthority(() -> false);
+        assertThrows(IllegalStateException.class, () -> saves.restorePrestigeBackup(prestige.toString()));
+        assertArrayEquals(current, Files.readAllBytes(primary));
+        assertArrayEquals(fallback, Files.readAllBytes(ordinary));
+        assertArrayEquals(original, Files.readAllBytes(prestige));
+        saves.setWriteAuthority(() -> true);
+        saves.restorePrestigeBackup(prestige.toString());
+        assertArrayEquals(original, Files.readAllBytes(primary));
+        assertArrayEquals(fallback, Files.readAllBytes(ordinary));
+        assertArrayEquals(original, Files.readAllBytes(prestige));
     }
     @Test public void profileRetainsLifetimeIdentityPreferencesAndCosmeticHistoryOnly() throws Exception {
         PlayerProfileManager profile = new PlayerProfileManager();

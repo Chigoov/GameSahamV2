@@ -137,7 +137,8 @@ public class OwnerAuditRegressionTest {
         TradingFacade game = game();
         assertEquals(2, game.getNewsFeed().size());
         assertFalse(game.recordResearchRead("NEWS-FUTURE-01"));
-        org.json.JSONArray announced = new org.json.JSONArray(game.getNewsFeedJson());
+        // This schedule is compared against the research engine's legacy articles and their saved IDs.
+        org.json.JSONArray announced = game.getResearchService().getNewsFeed(game.getGameTimestamp());
         java.util.Map<String, Long> schedule = new java.util.HashMap<>();
         for (int i=0; i<announced.length(); i++) {
             org.json.JSONObject article = announced.getJSONObject(i);

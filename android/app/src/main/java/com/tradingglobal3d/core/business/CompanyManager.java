@@ -2,6 +2,7 @@ package com.tradingglobal3d.core.business;
 
 import com.tradingglobal3d.core.economy.EconomyLedger;
 import com.tradingglobal3d.core.economy.LedgerEntryType;
+import com.tradingglobal3d.core.loans.LoanContract;
 import com.tradingglobal3d.core.model.Account;
 import com.tradingglobal3d.core.model.AccountType;
 import com.tradingglobal3d.core.model.Currency;
@@ -39,9 +40,18 @@ public final class CompanyManager {
         return companies.get(companyId);
     }
 
+    public synchronized boolean belongsToHolding(String companyId) {
+        return holdingByCompany.containsKey(companyId);
+    }
+
+    public synchronized boolean isInsolventAccount(String accountId) {
+        return companies.values().stream().anyMatch(company -> company.getAccountId().equals(accountId) && !company.isOperating());
+    }
+
     public synchronized int applySupplyChainCrisis() {
         int affected = 0;
         for (OperatingCompany company : companies.values()) {
+            if (!company.isOperating()) continue;
             String sector = company.getSectorModel();
             if (sector.equals("MANUFAKTUR") || sector.equals("RITEL") || sector.equals("ENERGY")) {
                 company.applySupplyChainCrisis();
@@ -123,8 +133,8 @@ public final class CompanyManager {
             EconomyLedger ledger,
             long timestamp) {
 
-        OperatingCompany company = companies.get(companyId);
-        if (company == null || !company.getAccountId().equals(companyAccount.getId())
+        OperatingCompany company = requireOperatingCompany(companyId);
+        if (!company.getAccountId().equals(companyAccount.getId())
                 || companyAccount.getType() != AccountType.COMPANY || personalAccount.getType() != AccountType.PERSONAL)
             throw new IllegalArgumentException("Akun transfer tidak sesuai perusahaan");
         if (amount.getCurrency() != Currency.IDR || !amount.isPositive()) throw new IllegalArgumentException("Nominal transfer wajib IDR positif");
@@ -208,7 +218,7 @@ public final class CompanyManager {
             if (!HOLDING_SECTORS.contains(sector) || staged.containsKey(sector))
                 throw new IllegalArgumentException("Sektor holding tidak valid atau berulang: " + sector);
             OperatingCompany company = companies.get(companyId);
-            if (company == null || !seenCompanies.add(companyId) || holdingByCompany.containsKey(companyId))
+            if (company == null || !company.isOperating() || !seenCompanies.add(companyId) || holdingByCompany.containsKey(companyId))
                 throw new IllegalArgumentException("Anak usaha holding tidak dikenal, duplikat, atau sudah berada dalam holding");
             String canonicalSector = resolveHoldingSector(company);
             if (!sector.equalsIgnoreCase(canonicalSector)) {
@@ -353,11 +363,12 @@ public final class CompanyManager {
 
         if (companies.get(company.getId()) != company || !company.getAccountId().equals(companyAccount.getId()))
             throw new IllegalArgumentException("Perusahaan/akun operasional tidak sesuai");
+        if (!company.isOperating()) return;
         long day = java.time.Instant.ofEpochMilli(timestamp).atOffset(java.time.ZoneOffset.ofHours(7)).toLocalDate().toEpochDay();
         if (day <= company.getLastOperationsDay()) return;
 
         Money payroll = company.calculateDailyPayroll();
-        company.setPayrollArrears(company.getPayrollArrears().add(payroll));
+        company.accruePayroll(payroll, timestamp);
         Money payrollPaid = settlePayrollArrears(companyAccount, company, ledger, timestamp);
         Money requiredCost = company.calculateDailyOperatingCost();
         Money paidCost = minimum(companyAccount.getAvailableCash(Currency.IDR), requiredCost);
@@ -376,13 +387,86 @@ public final class CompanyManager {
 
     private static Money minimum(Money first, Money second) { return first.isLessThan(second) ? first : second; }
 
+    private record InsolvencyClaim(LoanContract loan, Money due) {}
+    private record InsolvencyShare(InsolvencyClaim claim, Money payment, BigDecimal remainder) {}
+
+    public synchronized void settleRealizedInsolvency(OperatingCompany company, Account account, Account owner,
+            List<LoanContract> debts, EconomyLedger ledger, long now) throws JSONException {
+        JSONObject receipt = company.getInsolvency();
+        if (receipt == null || company.isClosedByInsolvency() || now < receipt.getLong("startsAt")) return;
+        if (companies.get(company.getId()) != company || !company.getAccountId().equals(account.getId())
+                || account.getType() != AccountType.COMPANY || owner.getType() != AccountType.PERSONAL)
+            throw new IllegalArgumentException("Akun penyelesaian pailit tidak sesuai");
+        if (account.getPositions().values().stream().anyMatch(position -> position.getQuantity() != 0)
+                || account.getTotalCash(Currency.USD).isPositive() || account.getReservedCash(Currency.IDR).isPositive())
+            return;
+        List<InsolvencyClaim> claims = new ArrayList<>();
+        Money debtTotal = Money.zero(Currency.IDR);
+        for (LoanContract loan : debts) {
+            if (loan.isClosed()) continue;
+            if (loan.getCollateralId() != null) return;
+            if (!account.getId().equals(loan.getAccountId()) || !"LOAN-CORP-01".equals(loan.getProductId()))
+                throw new IllegalStateException("Klaim pinjaman usaha tidak sesuai");
+            Money claim = loan.getTotalPayoffAmount();
+            if (claim.isPositive()) {
+                claims.add(new InsolvencyClaim(loan, claim));
+                debtTotal = debtTotal.add(claim);
+            }
+        }
+
+        Money cash = account.getAvailableCash(Currency.IDR);
+        Money wages = company.getPayrollArrears();
+        Money payrollPaid = minimum(cash, wages);
+        Money creditorCash = minimum(cash.subtract(payrollPaid), debtTotal);
+        List<InsolvencyShare> shares = new ArrayList<>();
+        Money roundedTotal = Money.zero(Currency.IDR);
+        for (InsolvencyClaim claim : claims) {
+            BigDecimal[] division = creditorCash.getAmount().multiply(claim.due().getAmount())
+                    .divideAndRemainder(debtTotal.getAmount());
+            Money payment = new Money(division[0], Currency.IDR);
+            roundedTotal = roundedTotal.add(payment);
+            shares.add(new InsolvencyShare(claim, payment, division[1]));
+        }
+        shares.sort(Comparator.comparing(InsolvencyShare::remainder).reversed()
+                .thenComparing(share -> share.claim().loan().getId()));
+        int remainderUnits = creditorCash.subtract(roundedTotal).getAmount().intValueExact();
+        Money surplus = cash.subtract(payrollPaid).subtract(creditorCash);
+        String key = "INSOLVENCY-" + company.getId();
+        if (payrollPaid.isPositive()) {
+            ledger.recordMutation(key + "-PAYROLL", account, LedgerEntryType.COMPANY_PAYROLL, payrollPaid, false, now,
+                    "Pembayaran gaji dari penyelesaian pailit");
+            company.applyPayrollPayment(payrollPaid);
+        }
+        JSONArray payments = new JSONArray();
+        for (int i = 0; i < shares.size(); i++) {
+            InsolvencyShare share = shares.get(i);
+            LoanContract loan = share.claim().loan();
+            Money amount = i < remainderUnits ? share.payment().add(Money.of(1, Currency.IDR)) : share.payment();
+            if (amount.isPositive()) ledger.recordMutation(key + "-LOAN-" + loan.getId(), account,
+                    LedgerEntryType.LOAN_REPAYMENT, amount, false, now, "Pembayaran klaim pinjaman pailit " + loan.getId());
+            loan.settleUnsecuredInsolvency(amount);
+            payments.put(new JSONObject().put("loanId", loan.getId()).put("paid", amount.getAmount())
+                    .put("unpaid", loan.getTotalPayoffAmount().getAmount()));
+        }
+        if (surplus.isPositive()) {
+            ledger.recordMutation(key + "-OWNER-DEBIT", account, LedgerEntryType.COMPANY_CAPITAL_WITHDRAWAL,
+                    surplus, false, now, "Pengembalian sisa kas pailit ke pemilik");
+            ledger.recordMutation(key + "-OWNER-CREDIT", owner, LedgerEntryType.COMPANY_CAPITAL_WITHDRAWAL,
+                    surplus, true, now, "Sisa kas penyelesaian pailit");
+        }
+        company.closeInsolvency(new JSONObject().put("closedAt", now).put("currency", "IDR")
+                .put("cashBeforePayments", cash.getAmount()).put("payrollPaid", payrollPaid.getAmount())
+                .put("payrollUnpaid", company.getPayrollArrears().getAmount())
+                .put("loanPayments", payments).put("ownerSurplus", surplus.getAmount()));
+    }
+
     private Money settlePayrollArrears(Account account, OperatingCompany company, EconomyLedger ledger, long timestamp) {
         Money payment = minimum(account.getAvailableCash(Currency.IDR), company.getPayrollArrears());
         if (payment.isPositive()) {
             ledger.recordMutation("PAYROLL-" + company.getId() + "-" + timestamp + "-" + ledger.getEntryCount(),
                     account, LedgerEntryType.COMPANY_PAYROLL, payment, false, timestamp,
                     "Pembayaran gaji dan tunggakan " + company.getName());
-            company.setPayrollArrears(company.getPayrollArrears().subtract(payment));
+            company.applyPayrollPayment(payment);
         }
         return payment;
     }
@@ -419,6 +503,12 @@ public final class CompanyManager {
         }
     }
 
+    private OperatingCompany requireOperatingCompany(String companyId) {
+        OperatingCompany company = requireCompany(companyId);
+        if (!company.isOperating()) throw new IllegalStateException("Operasi usaha berhenti karena pengajuan pailit");
+        return company;
+    }
+
     public synchronized JSONObject getStaff(String companyId) throws JSONException {
         OperatingCompany company = requireCompany(companyId);
         JSONArray employees = new JSONArray();
@@ -438,7 +528,7 @@ public final class CompanyManager {
     }
 
     public synchronized JSONObject previewStaffAction(String companyId, String action, String employeeId, String role) throws JSONException {
-        OperatingCompany company = requireCompany(companyId);
+        OperatingCompany company = requireOperatingCompany(companyId);
         if (action == null || employeeId == null || employeeId.trim().isEmpty())
             throw new IllegalArgumentException("Aksi dan identitas pegawai wajib diisi");
         if ((action.equals("HIRE") || action.equals("ASSIGN")) && (role == null || role.trim().isEmpty()))
@@ -534,7 +624,7 @@ public final class CompanyManager {
 
     public synchronized JSONObject previewCapitalTransfer(String companyId, boolean toCompany, Account personal,
             Account companyAccount, Money amount) throws JSONException {
-        OperatingCompany company = requireCompany(companyId);
+        OperatingCompany company = requireOperatingCompany(companyId);
         if (personal == null || personal.getType() != AccountType.PERSONAL || companyAccount == null
                 || companyAccount.getType() != AccountType.COMPANY || !company.getAccountId().equals(companyAccount.getId())
                 || amount == null || amount.getCurrency() != Currency.IDR || !amount.isPositive())
@@ -580,7 +670,7 @@ public final class CompanyManager {
     }
 
     public synchronized JSONObject previewCompanyAction(String companyId, String action, int hours, String benefitTier) throws JSONException {
-        OperatingCompany company = requireCompany(companyId);
+        OperatingCompany company = requireOperatingCompany(companyId);
         OperatingCompany projected = OperatingCompany.fromJsonObject(company.toJsonObject());
         Money cost = Money.zero(Currency.IDR);
         if ("UPGRADE".equals(action)) {

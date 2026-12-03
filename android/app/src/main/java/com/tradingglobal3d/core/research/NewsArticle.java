@@ -117,6 +117,11 @@ public final class NewsArticle {
                 && realNow < Math.addExact(effectStartsRealAt, effectDurationMinutes * 60000L);
     }
 
+    boolean hasEndedAt(long realNow) {
+        return effectStartsRealAt >= 0 && realNow >= effectStartsRealAt
+                && realNow - effectStartsRealAt >= effectDurationMinutes * 60000L;
+    }
+
     public JSONObject exportEffect() throws JSONException {
         return new JSONObject().put("id", id).put("startsRealAt", effectStartsRealAt)
                 .put("durationMinutes", effectDurationMinutes);

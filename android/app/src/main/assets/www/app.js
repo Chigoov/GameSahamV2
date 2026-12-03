@@ -128,6 +128,7 @@
                 }
                 const result = native.apply(target, args);
                 if (['startNewGame', 'confirmPrestige', 'confirmBackupRecovery'].includes(method) && safeJsonParse(result)?.success) {
+                    bridgeReadCache.clear();
                     try { localStorage.removeItem('game_last_snapshot'); } catch (unavailableCache) {}
                     lastSnapshotCacheAt = -Infinity;
                 }
@@ -383,6 +384,7 @@
         clockChasePerf = performance.now();
         clockSyncRunning = true;
         clockSyncBlocked = true;
+        flowPanel?.updateIssuerWatchState?.();
         if (startupPending) showStartupState();
         if (clockDisplay) clockDisplay.setAttribute('aria-busy', 'true');
         cancelAnimationFrame(clockChaseFrame);
@@ -398,6 +400,7 @@
                 cancelAnimationFrame(clockChaseFrame);
                 if (clockDisplay) clockDisplay.removeAttribute('aria-busy');
                 if (error) {
+                    flowPanel?.updateIssuerWatchState?.();
                     anchorGameTimestamp = displayedTimestamp || anchorGameTimestamp;
                     anchorPerfNow = performance.now();
                     anchorRate = 0;
@@ -408,6 +411,7 @@
                     return;
                 }
                 clockSyncBlocked = false;
+                flowPanel?.updateIssuerWatchState?.();
                 window.clearNativeSaveFailure?.();
                 if (snap) {
                     const domainTimestamp = Number(snap.clock?.timestamp) || clockChaseTo;
@@ -429,6 +433,7 @@
                     playUiAccent(document.getElementById('home-date'));
                 }
                 refreshNotificationSettingsView?.();
+                try { updateEarningsAtBoundary(snap); } catch (error) { console.warn('Laporan belum diperbarui:', error.message); }
                 openPendingNotificationDestination();
                 resolve(snap);
                 if (firstSuccessfulSync) checkAndShowAbsenceReport();
@@ -633,6 +638,7 @@
         panel.append(grid);
     }
     function openNewsDetail(news, returnTo = null) {
+        if (news.releaseId) { earningsOpenArticle(news, returnTo); return; }
         const detail = showFlow('Kabar & Dampak Pasar');
         playUiEntrance(detail, 160, 0);
         if (returnTo) {
@@ -1085,15 +1091,17 @@
                 if (achCountEl) achCountEl.textContent = `${snap.playerProgress.achievementsUnlocked}/${snap.playerProgress.totalAchievements} pencapaian diraih`;
 
                 if (freshProgress) {
+                    const newBadge = lastKnownAchievements !== null && snap.playerProgress.achievementsUnlocked > lastKnownAchievements;
+                    const badgeMessage = `Badge baru diraih! (${snap.playerProgress.achievementsUnlocked}/${snap.playerProgress.totalAchievements})`;
                     if (levelIncreased) {
-                        showGameToast('achievement', 'Level Naik!', `Selamat! Kamu telah mencapai Level ${level}`);
+                        showGameToast('achievement', 'Level Naik!', `Selamat! Kamu telah mencapai Level ${level}` + (newBadge ? ' · ' + badgeMessage : ''));
                         if (homeProgressChanged) {
                             homeLevelPending = true;
                             showHomeLevelCelebration();
                         }
                     }
-                    if (lastKnownAchievements !== null && snap.playerProgress.achievementsUnlocked > lastKnownAchievements) {
-                        showGameToast('achievement', 'Pencapaian Terbuka!', `Badge baru diraih! (${snap.playerProgress.achievementsUnlocked}/${snap.playerProgress.totalAchievements})`);
+                    if (newBadge && !levelIncreased) {
+                        showGameToast('achievement', 'Pencapaian Terbuka!', badgeMessage);
                     }
                     lastKnownLevel = Number.isFinite(level) ? level : null;
                     lastKnownAchievements = snap.playerProgress.achievementsUnlocked;
@@ -1191,7 +1199,7 @@
         try {
             const feed = JSON.parse(bridge.getResearchFeed());
             if (feed.success === false || !Array.isArray(feed.news)) throw new Error(feed.message || 'Kabar pasar belum dapat dimuat.');
-            const allNews = feed.news;
+            const allNews = feed.news.filter(news => !news.releaseId);
             rememberNews(allNews);
             const signature = homeNewsFilter + JSON.stringify(allNews.map(n => [n.id, n.isPublished, n.headline, n.content, n.direction, n.estimatedRange]));
             if (signature === homeNewsSignature && container.childElementCount) { updateNewsEffects(); return; }
@@ -1283,8 +1291,12 @@
         card.setAttribute('aria-label', `Posisi ${pos.ticker || pos.instrumentId} ${pos.exchange || ''}, ${sharesText}, nilai ${pos.marketValue}, laba rugi ${pos.unrealizedPnL} (${pos.unrealizedPnLPercent || '0.00'}%)`);
 
         // Ketika diklik, langsung menuju ke pasar emitennya
-        card.onclick = () => navigateToStockMarketDetail(pos.instrumentId, pos.ticker, pos.exchange);
-        card.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); navigateToStockMarketDetail(pos.instrumentId, pos.ticker, pos.exchange); } };
+        const openPosition = () => pos.instrumentId === EARNINGS_ISSUER && bridge.getIssuerEarningsRelease
+                && latestSnapshot?.gameMode !== 'HISTORICAL_REPLAY'
+            ? openPositionDetailModal(pos.instrumentId)
+            : navigateToStockMarketDetail(pos.instrumentId, pos.ticker, pos.exchange);
+        card.onclick = openPosition;
+        card.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPosition(); } };
 
         // Kolom 1: Ticker & Total Modal (Invested)
         const col1 = node('div', 'port-col-ticker');
@@ -1349,13 +1361,16 @@
         card.setAttribute('aria-label', `Posisi ${pos.ticker || pos.instrumentId} ${pos.exchange || ''}, ${sharesText}, nilai ${pos.marketValue}, laba rugi ${pos.unrealizedPnL} (${pos.unrealizedPnLPercent || '0.00'}%)`);
     }
 
-    function openPositionDetailModal(instrumentId) {
+    function openPositionDetailModal(instrumentId, accountId = currentAccount?.id) {
         if (deferViewRead(openPositionDetailModal, ...arguments)) return;
         if (!currentAccount || !bridge.getPortfolio) return;
         try {
-            const portfolio = JSON.parse(bridge.getPortfolio(currentAccount.id));
+            const portfolio = JSON.parse(bridge.getPortfolio(accountId));
             const position = (portfolio.positions || []).find(p => p.instrumentId === instrumentId);
-            if (!position) return;
+            if (!position) {
+                if (instrumentId === EARNINGS_ISSUER) flowText(showFlow('Detail posisi'), 'Status posisi', 'Posisi BBCA sudah tidak tersedia untuk akun ini.');
+                return;
+            }
             activeDetailPositionInstrumentId = instrumentId;
             const isClosed = position.quantity === 0;
             const panel = showFlow('Detail posisi');
@@ -1381,10 +1396,13 @@
                 }
                 flowText(panel, label, val);
             });
+            if (instrumentId === EARNINGS_ISSUER) earningsEntry(panel, 'position', () => openPositionDetailModal(instrumentId, accountId));
             flowText(panel, 'Catatan', isClosed
                 ? 'Posisi telah ditutup sepenuhnya. Nilai laba/rugi terealisasi di atas belum dikurangi biaya transaksi.'
                 : 'Nilai laba/rugi terealisasi di atas belum dikurangi biaya transaksi.');
 
+            if (instrumentId === EARNINGS_ISSUER && panel.querySelector('.earn-entry')) earningsAction(panel, 'Lihat BBCA di Pasar',
+                () => navigateToStockMarketDetail(instrumentId, position.ticker, position.exchange));
             // Tombol tindakan ke tiket order / pasar
             flowButton(panel, 'Beli / Jual saham ini', () => {
                 const stock = {
@@ -1790,9 +1808,8 @@
             }
             panel._lastOwnershipSig = ownSig;
 
-            let mappedShares = 0;
-            rawHolders.forEach(h => { mappedShares += Number(h.quantity || 0); });
-            const unmappedShares = Math.max(0, totalShares - mappedShares);
+            const mappedShares = Number(snapshot.mappedShares || 0);
+            const unmappedShares = Number(snapshot.unknownLegacyShares || 0);
             const unmappedPct = totalShares > 0 ? (unmappedShares / totalShares) * 100 : 0;
             const mappedPct = totalShares > 0 ? (mappedShares / totalShares) * 100 : 0;
 
@@ -1810,11 +1827,11 @@
                 </div>
                 <div style="height:10px; border-radius:5px; overflow:hidden; display:flex; margin:8px 0 6px; background:rgba(255,255,255,0.08); width:100%; box-sizing:border-box;">
                     <div style="width:${mappedPct}%; background:#F59E0B;" title="Tercatat ${mappedPct.toFixed(1)}%"></div>
-                    <div style="width:${unmappedPct}%; background:#10B981;" title="Publik / Tak Terpetakan ${unmappedPct.toFixed(1)}%"></div>
+                    <div style="width:${unmappedPct}%; background:#10B981;" title="Belum terpetakan ${unmappedPct.toFixed(1)}%"></div>
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:10px; font-size:0.72rem; color:var(--text-secondary);">
                     <span><strong style="color:#F59E0B;">■</strong> Tercatat (${mappedPct.toFixed(1)}%)</span>
-                    <span><strong style="color:#10B981;">■</strong> Publik / Lainnya (${unmappedPct.toFixed(1)}%)</span>
+                    <span><strong style="color:#10B981;">■</strong> Belum terpetakan (${unmappedPct.toFixed(1)}%)</span>
                 </div>
             `;
             meta.appendChild(summaryBox);
@@ -1823,7 +1840,7 @@
             const displayCards = [];
 
             let otherSmallHoldersShares = 0;
-            rawHolders.forEach(holder => {
+            rawHolders.filter(holder => !holder.isTreasury).forEach(holder => {
                 const qty = Number(holder.quantity || 0);
                 if (qty > 0) {
                     const pct = (qty / totalShares) * 100;
@@ -1846,10 +1863,10 @@
             if (otherSmallHoldersShares > 0) {
                 const otherPct = (otherSmallHoldersShares / totalShares) * 100;
                 displayCards.push({
-                    name: 'Pemegang Saham Publik Lainnya (< 1%)',
+                    name: 'Akun tercatat di bawah 1%',
                     quantity: otherSmallHoldersShares,
                     percent: otherPct,
-                    tag: 'Ritel & Publik',
+                    tag: 'Gabungan akun',
                     tagBg: 'rgba(255,255,255,0.06)',
                     tagColor: 'var(--text-muted)'
                 });
@@ -1857,10 +1874,10 @@
 
             if (unmappedShares > 0) {
                 displayCards.push({
-                    name: 'Masyarakat / Saham Tak Terpetakan',
+                    name: 'Saham belum terpetakan',
                     quantity: unmappedShares,
                     percent: unmappedPct,
-                    tag: 'Free Float',
+                    tag: 'Atribusi belum tersedia',
                     tagBg: 'rgba(16,185,129,0.2)',
                     tagColor: '#10B981'
                 });
@@ -1879,7 +1896,7 @@
 
                 card.innerHTML = `
                     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px; min-width:0;">
-                        <strong style="color:#FFF; font-size:0.86rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1;">${item.name}</strong>
+                        <strong style="color:#FFF; font-size:0.86rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1;"></strong>
                         <span class="badge" style="background:${item.tagBg}; color:${item.tagColor}; font-weight:700; font-size:0.68rem; flex-shrink:0; white-space:nowrap;">${item.tag}</span>
                     </div>
                     <div style="display:flex; justify-content:space-between; align-items:center; font-variant-numeric:tabular-nums; min-width:0;">
@@ -1887,6 +1904,7 @@
                         <strong style="color:var(--text); font-size:0.95rem; font-weight:700; flex-shrink:0;">${item.percent < 0.01 ? '<0.01%' : item.percent.toFixed(2) + '%'}</strong>
                     </div>
                 `;
+                card.querySelector('strong').textContent = item.name;
                 list.appendChild(card);
             });
             panel.dataset.status = 'success';
@@ -2074,6 +2092,7 @@
     }
 
     function showMarketLoadError() {
+        setMarketListStatus('');
         const list = document.getElementById('stock-list-container');
         list.replaceChildren();
         document.getElementById('market-highlights').replaceChildren();
@@ -2203,6 +2222,23 @@
         if (activeId) [...highlights.querySelectorAll('button')].find(button => button.dataset.instrumentId === activeId)?.focus({preventScroll: true});
     }
 
+    let marketStatusTimer;
+    function setMarketListStatus(result) {
+        const pending = result === null;
+        const status = document.getElementById('stock-list-status');
+        const wasPending = status.dataset.pending === 'true';
+        status.dataset.pending = String(pending);
+        document.getElementById('stock-list-updating').hidden = !pending;
+        const message = document.getElementById('stock-list-result');
+        message.classList.toggle('sr-only', pending);
+        if (pending) {
+            if (!wasPending) marketStatusTimer = setTimeout(() => { message.textContent = 'Memperbarui hasil…'; }, 400);
+        } else {
+            clearTimeout(marketStatusTimer);
+            if (message.textContent !== result) message.textContent = result;
+        }
+    }
+
     function loadStocks() {
         if (deferViewRead(loadStocks)) return;
         const searchKey = marketSearchKey();
@@ -2220,15 +2256,11 @@
         }
         const listContainer = document.getElementById('stock-list-container');
         listContainer.innerHTML = '';
-        const listStatus = document.getElementById('stock-list-status');
-        if (listStatus) {
-            listStatus.textContent = stocks.length
-                ? ''
-                : watchlistOnly && !query.trim() && !exchange && !sector ? 'Watchlist masih kosong.' : 'Tidak ada emiten untuk filter ini.';
-        }
-
         renderMarketHighlights(stocks);
         stocks.forEach(st => listContainer.appendChild(createStockListItem(st, () => openMarketSearchResult(st, searchKey))));
+        setMarketListStatus(stocks.length
+            ? stocks.length.toLocaleString('id-ID') + ' emiten ditemukan' + (stocks.length === 1 && query.trim() ? ' · ' + stocks[0].ticker : '')
+            : watchlistOnly && !query.trim() && !exchange && !sector ? 'Watchlist masih kosong.' : 'Tidak ada emiten untuk pencarian dan filter ini.');
     }
 
 
@@ -2665,7 +2697,7 @@
             const categories = [
                 { id: 'saham-order', title: 'Saham & Order', desc: 'Posisi saham, order aktif, dan riwayat transaksi saham', icon: '📈', routes: [
                     { id: 'order-history', label: 'Order aktif & riwayat', run: () => openPortfolioOrders() },
-                    { id: 'corporate-actions', label: 'Aksi korporasi & voting RUPS', run: () => openCorporateActionModal() }
+                    { id: 'corporate-actions', label: 'Hak Pemegang Saham', run: () => openShareholderRights() }
                 ] },
                 { id: 'dompet-valuta', title: 'Dompet & Valuta', desc: 'Saldo IDR/USD, dana tertahan, pertukaran valuta, dan riwayat kas', icon: '💵', routes: [
                     { id: 'fx', label: 'Tukar IDR / USD', run: () => openFxForm() },
@@ -2941,7 +2973,7 @@
     let collectionFilterOwnership = 'ALL';
 
     function loadFirmaView(activeSubtab) {
-        if (['usaha', 'koleksi', 'dana'].includes(activeSubtab)) currentFirmaSubtab = activeSubtab;
+        if (['usaha', 'koleksi', 'dana', 'hak-saham'].includes(activeSubtab)) currentFirmaSubtab = activeSubtab;
         const waiting = deferViewRead(loadFirmaView, ...arguments);
         if (waiting && currentFirmaSubtab !== 'usaha') return;
         if (!waiting) refreshSnapshot();
@@ -2979,6 +3011,12 @@
             view.append(subnav, content);
         }
 
+        if (!subnav.querySelector('[data-firma-subtab="hak-saham"]')) {
+            const rights = node('button','subtab-pill','Hak Pemegang Saham');
+            rights.type = 'button';
+            rights.dataset.firmaSubtab = 'hak-saham';
+            subnav.append(rights);
+        }
         const btnUsaha = subnav.querySelector('#firma-subtab-usaha');
         const btnKoleksi = subnav.querySelector('#firma-subtab-koleksi');
         if (btnUsaha && Array.isArray(companies)) {
@@ -3010,6 +3048,8 @@
             renderCollectionsGallery(content, false);
         } else if (currentFirmaSubtab === 'dana') {
             renderFirmaDanaSection(content);
+        } else if (currentFirmaSubtab === 'hak-saham') {
+            renderShareholderRights(content, () => loadFirmaView('hak-saham'));
         }
         if (currentTab === 'firma' && !flowPanel && previousSubtab && previousSubtab !== currentFirmaSubtab) {
             playUiEntrance(content, 160);
@@ -3098,14 +3138,15 @@
                         const meta = node('div', 'section-heading company-card-status');
                         meta.append(
                             node('span', 'badge', c.level == null ? 'Level 1' : `Level ${c.level}`),
-                            node('span', 'badge-status', c.isHalted ? 'Tersuspensi' : 'Operasional Normal')
+                            node('span', 'badge-status', c.insolvency?.status === 'CLOSED' ? 'Ditutup'
+                                : c.insolvency ? 'Dalam penyelesaian' : c.isHalted ? 'Tersuspensi' : 'Operasional Normal')
                         );
                         const metrics = node('div', 'company-card-metrics');
                         flowText(metrics, 'Kas operasional', formatMoney(c.cash));
                         flowText(metrics, 'Arus kas bersih · hari terakhir', companyCashflowLabel(c.latestOperations) || 'Belum ada laporan');
-                        const btnOpen = node('button', 'btn-primary', 'Kelola Usaha');
+                        const btnOpen = node('button', 'btn-primary', c.insolvency ? 'Lihat pengajuan pailit' : 'Kelola Usaha');
                         btnOpen.type = 'button';
-                        btnOpen.onclick = () => openCompanyDetailModal(c);
+                        btnOpen.onclick = () => c.insolvency ? openCompanyInsolvency(c, null, false, loadFirmaView) : openCompanyDetailModal(c);
                         cCard.append(identity, meta, metrics, btnOpen);
                         flowText(cCard, 'Data usaha', companyDataDate());
                         compSection.append(cCard);
@@ -3421,6 +3462,10 @@
                 actionGroup.append(capBtn, loanBtn);
                 funding.append(actionGroup);
                 card.append(funding);
+                const insolvency = node('section', 'card');
+                insolvency.append(node('h2', 'card-title', 'Status dan kewajiban usaha'));
+                flowButton(insolvency, 'Tinjau pengajuan pailit', () => openCompanyInsolvency(c));
+                card.append(insolvency);
 
                 const history = node('details', 'card company-reports');
                 const reportsPanel = node('div');
@@ -4591,7 +4636,14 @@
     window.finishNativeCalendar = destination => {
         nativeCalendarVisible = false;
         requestClockSync(true).catch(() => {});
-        if (destination === 'IPO') openIpoCenter();
+        if (destination.startsWith('EARNINGS:')) {
+            earningsOpen(destination.slice('EARNINGS:'.length), 'native-calendar', () => {
+                try {
+                    bridgeResult('openNativeCalendar');
+                    nativeCalendarVisible = true;
+                } catch (error) { showGameToast('warning', 'Kalender belum dibuka', error.message); }
+            });
+        } else if (destination === 'IPO') openIpoCenter();
         else if (destination === 'BANK') openFinanceRoute('bank');
         else if (destination === 'MARKET') switchTab('pasar');
         else if (currentTab === 'keuangan') returnToFinanceMenu();
@@ -4701,9 +4753,9 @@
                     const rf = JSON.parse(bridge.getResearchFeed());
                     if (rf && Array.isArray(rf.news) && rf.news.length > 0) {
                         rememberNews(rf.news);
-                        let filtered = rf.news;
-                        if (keuanganNewsFilter === 'good') filtered = rf.news.filter(n => Number(n.sentimentImpact) > 0 || n.direction === 'POSITIF');
-                        else if (keuanganNewsFilter === 'bad') filtered = rf.news.filter(n => Number(n.sentimentImpact) < 0 || n.direction === 'NEGATIF');
+                        let filtered = rf.news.filter(n => !n.releaseId);
+                        if (keuanganNewsFilter === 'good') filtered = filtered.filter(n => Number(n.sentimentImpact) > 0 || n.direction === 'POSITIF');
+                        else if (keuanganNewsFilter === 'bad') filtered = filtered.filter(n => Number(n.sentimentImpact) < 0 || n.direction === 'NEGATIF');
 
                         if (!filtered.length) {
                             newsContainer.innerHTML = '<p style="font-size:0.8rem; color:var(--text-muted); margin:8px 0;">Belum ada berita pada kategori ini.</p>';
@@ -4969,6 +5021,8 @@
         }
         parent.dataset.calendarDate = agenda.today;
         const events = agenda.events;
+        const scheduled = events.find(event => event.action === 'EARNINGS' && event.status === 'Terjadwal');
+        if (scheduled) nextEarnings = {at:scheduled.releaseAt, runId:agenda.runId};
         const matches = (event, date) => (!date || (event.startDate <= date && date <= event.endDate))
             && (currentKalenderFilter === 'ALL' || event.category === currentKalenderFilter);
         const formatDate = value => new Date(value + 'T12:00:00+07:00').toLocaleDateString('id-ID',
@@ -5041,7 +5095,8 @@
                 const label = event.action === 'IPO' && currentKalenderViewMode === 'BY_DAY' && selectedDate !== agenda.today
                     ? 'Lihat IPO' : event.actionLabel;
                 const button = node('button','btn-mini',label); button.type = 'button';
-                button.onclick = () => event.action === 'IPO' ? openIpoCenter() : event.action === 'BANK'
+                button.onclick = () => event.action === 'EARNINGS' ? earningsOpen(event.releaseId, 'calendar',
+                    () => earningsReturnCalendar(event.startDate), button) : event.action === 'IPO' ? openIpoCenter() : event.action === 'BANK'
                     ? loadKeuanganView('bank') : switchTab('pasar');
                 action.append(button); card.append(action);
             }
@@ -5367,6 +5422,7 @@
         catch (error) { flowText(panel, 'Pengaturan belum dapat dibuka', error.message); return; }
         if (!settings.supported) {
             emptyState(panel, 'Tersedia di aplikasi Android', 'Pengaturan izin dan jadwal notifikasi memakai layanan Android.');
+            flowButton(panel, 'Kotak pesan', openNotificationHistoryModal);
             return;
         }
         panel.append(node('p', 'notification-note', 'Terima kabar penting saat Anda meninggalkan permainan.'));
@@ -5487,12 +5543,16 @@
                 row.append(node('strong', '', String(item.title || 'Pemberitahuan')), node('p', '', String(item.text || item.message || '')));
                 const timestamp = Number(item.receivedAt || item.timestamp);
                 if (Number.isFinite(timestamp) && timestamp > 0) row.append(node('small', 'notification-note', new Date(timestamp).toLocaleString('id-ID', {timeZone:'Asia/Jakarta'}) + ' WIB · waktu nyata'));
+                if (item.instrumentId) flowButton(row, 'Buka detail hak emiten',
+                    () => openIssuerRights(item.instrumentId, openNotificationHistoryModal, 'actions'));
                 section.append(row);
             });
             panel.append(section);
         };
         try { renderEntries('Notifikasi game', bridgeResult('getNotificationHistory').entries || [], 'Belum ada notifikasi game.'); }
         catch (error) { flowText(panel, 'Riwayat belum dapat dibuka', error.message); }
+        try { renderEntries('Pantauan emiten', bridgeResult('getIssuerWatch', null).events || [], 'Belum ada perubahan dari emiten yang dipantau.'); }
+        catch (error) { flowText(panel, 'Pantauan emiten belum dapat dibuka', error.message); }
         renderEntries('Pesan sesi', getToastHistory(), 'Pesan yang muncul selama permainan akan tercatat di sini.');
     }
     window.openNotificationHistoryModal = openNotificationHistoryModal;
@@ -5681,6 +5741,7 @@
         const panel = showFlow('Berita Pasar & Riset Terkini');
         playUiEntrance(panel, 160, 0);
         panel.setAttribute('data-modal-id', 'research-news-feed-modal');
+        try { readEarnings(); } catch (error) { /* The regular Warta feed remains available. */ }
         flowText(panel, 'Warta Ekonomi Simulasi', 'Catatan peristiwa dan rilis data bursa yang telah terbit resmi pada waktu permainan.');
 
         if (!bridge.getResearchFeed) {
@@ -5697,6 +5758,7 @@
                 panel.append(empty);
             } else {
                 news.forEach(n => {
+                    if (n.releaseId) { earningsNewsCard(panel, n); return; }
                     const card = node('article', 'card news-card');
                     const topRow = node('div', 'section-heading');
                     topRow.style.margin = '0 0 6px 0';
@@ -5729,6 +5791,345 @@
     let activeRequestId = null;
     let orderDraft = null;
     let orderPreview = null;
+    const EARNINGS_ISSUER = 'IDX:BBCA';
+    const earningsNumber = new Intl.NumberFormat('id-ID');
+    const earningsDate = new Intl.DateTimeFormat('id-ID', {
+        day:'numeric', month:'short', year:'numeric', timeZone:'Asia/Jakarta'
+    });
+    const earningsTime = new Intl.DateTimeFormat('id-ID', {
+        hour:'2-digit', minute:'2-digit', hourCycle:'h23', timeZone:'Asia/Jakarta'
+    });
+
+    let nextEarnings = null;
+    function readEarnings(releaseId = null) {
+        if (typeof bridge.getIssuerEarningsRelease !== 'function') return {success:false, code:'NOT_FOUND'};
+        const result = JSON.parse(bridge.getIssuerEarningsRelease(EARNINGS_ISSUER, releaseId));
+        if (result.state === 'SCHEDULED') nextEarnings = {at:result.releaseAt, runId:result.runId};
+        return result;
+    }
+
+    function updateEarningsAtBoundary(snapshot) {
+        if (!nextEarnings || snapshot?.recoveryRequired || snapshot?.financialWritesBlocked) return;
+        if (nextEarnings.runId !== snapshot?.runId) { nextEarnings = null; return; }
+        if (Number(snapshot?.clock?.timestamp) < nextEarnings.at) return;
+        const detail = readEarnings();
+        if (detail.state !== 'PUBLISHED') return;
+        nextEarnings = null;
+        if (flowPanel?.classList.contains('earn-report')) flowPanel.earningsRefresh();
+        else if (flowPanel?.dataset.modalId === 'research-news-feed-modal') {
+            const layer = flowPanel.closest('.flow-page');
+            const scroll = layer.scrollTop;
+            openResearchNewsFeedModal();
+            requestAnimationFrame(() => { if (earningsScroll()) earningsScroll().scrollTop = scroll; });
+        } else if (!flowPanel && currentTab === 'keuangan' && currentKeuanganSubtab === 'kalender' && !nativeCalendarVisible) {
+            const scroll = earningsScroll()?.scrollTop || 0;
+            calendarAgendaCache = null;
+            loadKeuanganView('kalender', true);
+            requestAnimationFrame(() => { if (earningsScroll()) earningsScroll().scrollTop = scroll; });
+        }
+        document.querySelectorAll('[data-earn-entry]').forEach(entry => entry.earningsRefresh());
+    }
+
+    function earningsWhen(timestamp) {
+        return earningsDate.format(timestamp) + ', ' + earningsTime.format(timestamp).replace(':', '.') + ' WIB';
+    }
+
+    function earningsDecimal(raw) {
+        const parts = typeof raw === 'string' && /^(-?)([0-9]+)(?:\.([0-9]+))?$/.exec(raw);
+        if (!parts) return null;
+        const whole = BigInt(parts[2]);
+        const fraction = (parts[3] || '').replace(/0+$/, '');
+        return { whole, fraction, negative: parts[1] === '-' && (whole !== 0n || fraction !== '') };
+    }
+
+    function earningsRupiah(raw, short = false) {
+        const value = earningsDecimal(raw);
+        if (!value) return 'Belum tersedia';
+        const {whole, fraction, negative} = value;
+        const prefix = negative ? '−Rp' : 'Rp';
+        if (short && whole >= 1_000_000n) {
+            const [scale, unit] = whole >= 1_000_000_000_000n ? [1_000_000_000_000n, 'triliun']
+                : whole >= 1_000_000_000n ? [1_000_000_000n, 'miliar'] : [1_000_000n, 'juta'];
+            const tenth = scale / 10n;
+            const tenths = (whole + tenth / 2n) / tenth;
+            return prefix + earningsNumber.format(tenths / 10n) + (tenths % 10n ? ',' + tenths % 10n : '') + ' ' + unit;
+        }
+        return prefix + earningsNumber.format(whole) + (fraction ? ',' + fraction.padEnd(2, '0') : '');
+    }
+
+    function earningsNumberNode(tag, text) {
+        const element = node(tag, '');
+        const groups = text.split('.');
+        element.append(groups[0]);
+        for (const group of groups.slice(1)) element.append('.', node('wbr', ''), group);
+        return element;
+    }
+
+    function earningsPct(value) {
+        return earningsDecimal(value) ? value.replace('.', ',') + '%' : 'Belum tersedia';
+    }
+
+    function earningsDelta(value, unit) {
+        if (!earningsDecimal(value)) return null;
+        const sign = Math.sign(Number(value));
+        const text = String(value).replace(/^-/, '').replace('.', ',');
+        return node('span', 'earn-delta ' + (sign < 0 ? 'down' : sign > 0 ? 'up' : ''),
+            (sign < 0 ? 'Turun ' : sign > 0 ? 'Naik ' : 'Tetap ') + text + unit);
+    }
+
+    function earningsAction(parent, label, action) {
+        const button = flowButton(parent, label, action);
+        button.classList.add('earn-action');
+        button.type = 'button';
+        return button;
+    }
+
+    function earningsScroll() {
+        return document.querySelector('.flow-page') || document.querySelector('.app-scroll');
+    }
+
+    function earningsSelectCalendarDay(selectedDate, now) {
+        const day = value => new Date(value + 'T00:00:00Z').getTime();
+        currentKalenderDayOffset = Math.max(-1, Math.min(4, (day(selectedDate) - day(gameDateKey(now))) / 86400000));
+    }
+
+    function earningsReturnCalendar(selectedDate) {
+        try { earningsSelectCalendarDay(selectedDate, bridgeResult('getCalendarAgenda').timestamp); }
+        catch (error) { console.warn('Waktu kalender belum dapat dimuat.', error); }
+        calendarAgendaCache = null;
+        loadKeuanganView('kalender', true);
+    }
+
+    function earningsRestore(reopen, selector, y) {
+        reopen();
+        function restore(remaining) {
+            const source = document.querySelector(selector);
+            if (!source && remaining > 0) {
+                requestAnimationFrame(() => restore(remaining - 1));
+                return;
+            }
+            const scroller = earningsScroll();
+            if (scroller) scroller.scrollTop = y;
+            source?.focus({preventScroll:true});
+        }
+        requestAnimationFrame(() => restore(90));
+    }
+
+    function earningsEntry(parent, origin, reopen) {
+        const section = node('section', 'earn-entry');
+        section.dataset.earnEntry = origin;
+        parent.append(section);
+        section.earningsRefresh = () => {
+            let data;
+            const key = 'earn-' + origin + '-entry';
+            const keepFocus = document.activeElement?.id === key;
+            section.replaceChildren();
+            const title = node('h3', '', origin === 'market' ? 'Laporan kuartal' : 'Laporan emiten');
+            section.append(title);
+            try {
+                data = readEarnings();
+                if (data.code === 'NOT_FOUND') { section.remove(); return; }
+                if (!data.success) throw Error('Laporan belum dapat dimuat.');
+            }
+            catch (error) {
+                section.append(node('p', '', 'Laporan belum dapat dimuat.'));
+                earningsAction(section, 'Coba lagi', section.earningsRefresh).id = key;
+                return;
+            }
+            const ready = data.state === 'PUBLISHED';
+            section.dataset.releaseId = data.releaseId;
+            section.append(node('p', '', ready ? 'Laporan ' + data.period + ' terbit'
+                : 'Terjadwal · ' + earningsWhen(data.releaseAt) + ' · waktu game'));
+            earningsAction(section, ready ? 'Baca laporan' : 'Lihat jadwal',
+                () => earningsOpen(data.releaseId, origin, reopen, section.querySelector('button'))).id = key;
+            if (keepFocus) section.querySelector('button').focus({preventScroll:true});
+            if (ready && origin === 'market') section.append(node('small', '', 'Riwayat · ' + data.period));
+        };
+        section.earningsRefresh();
+    }
+
+    function earningsNewsCard(panel, news) {
+        const card = node('article', 'card news-card earn-news');
+        card.dataset.earnArticle = news.id;
+        card.dataset.releaseId = news.releaseId;
+        card.append(node('small', '', 'Simulasi game · ' + earningsWhen(news.publishedAt)),
+            node('h3', '', news.headline), node('p', '', news.content));
+        const button = earningsAction(card, 'Buka artikel BBCA', () => earningsOpenArticle(news, openResearchNewsFeedModal));
+        button.id = 'earn-earnings-news';
+        panel.append(card);
+    }
+
+    function earningsOpenArticle(news, reopen, wartaReturn = null) {
+        const position = earningsScroll()?.scrollTop || 0;
+        const previous = wartaReturn || (() =>
+            earningsRestore(reopen || openResearchNewsFeedModal, '#earn-earnings-news', position));
+        const panel = showFlow('Warta · BBCA');
+        panel.classList.add('earn-screen');
+        panel.dataset.earnArticleView = news.id;
+        panel.returnTo = previous;
+        let summary;
+        try { summary = readEarnings(news.releaseId); } catch (error) { summary = null; }
+        if (!panel.isConnected) return;
+        if (!summary || summary.state !== 'PUBLISHED') {
+            panel.append(node('p', '', 'Artikel ini belum terbit.'));
+            return;
+        }
+        panel.append(node('small', '', 'Simulasi game · ' + earningsWhen(news.publishedAt)),
+            node('h2', '', news.headline), node('p', '', news.content));
+        const button = earningsAction(panel, 'Baca laporan', () =>
+            earningsOpen(news.releaseId, 'news', () => earningsOpenArticle(news, reopen, previous), button));
+        button.id = 'earn-news-report';
+    }
+
+    function earningsOpen(releaseId, origin, reopen, trigger) {
+        const y = earningsScroll()?.scrollTop || 0;
+        if (trigger && !trigger.id) trigger.id = 'earn-calendar-report';
+        const selector = origin === 'calendar' ? '[data-event-id="' + releaseId + '-CAL"] button' : trigger ? '#' + trigger.id : null;
+        const panel = showFlow('Laporan emiten');
+        panel.classList.add('earn-screen', 'earn-report');
+        panel.dataset.earnOrigin = origin;
+        panel.dataset.releaseId = releaseId;
+        panel.returnTo = selector ? () => earningsRestore(reopen, selector, y) : reopen;
+        const identity = node('div', 'earn-identity');
+        const period = node('h2', '', 'BBCA');
+        identity.append(createIssuerLogo({id:EARNINGS_ISSUER}), period, node('small', '', 'Simulasi game'));
+        const content = node('div', 'earn-body');
+        panel.append(identity, content);
+        const notice = node('p', 'sr-only');
+        notice.setAttribute('role', 'status');
+        panel.append(notice);
+        let last = null;
+        let revision = 0;
+        panel.earningsRefresh = async () => {
+            const request = ++revision;
+            if (!last) {
+                const loading = node('p', '', 'Memuat laporan…');
+                loading.setAttribute('role', 'status');
+                content.replaceChildren(loading);
+            }
+            let data;
+            try {
+                if (clockSyncRunning) await clockSyncPromise;
+                else await new Promise(resolve => setTimeout(resolve, 0));
+                if (!panel.isConnected) return;
+                data = readEarnings(releaseId);
+            }
+            catch (error) { data = {success:false}; }
+            if (!panel.isConnected || request !== revision) return;
+            if (!data.success) {
+                const missing = data.code === 'NOT_FOUND';
+                const error = node('div', 'earn-error');
+                error.append(node('p', '', missing ? 'Laporan ini tidak tersedia.' : 'Laporan belum dapat dimuat.'));
+                if (!missing) earningsAction(error, 'Coba lagi', () => panel.earningsRefresh());
+                if (last) {
+                    content.querySelector('.earn-error')?.remove();
+                    content.prepend(error);
+                } else content.replaceChildren(error);
+                error.querySelector('button')?.focus({preventScroll:true});
+                return;
+            }
+            const announced = last?.state === 'SCHEDULED' && data.state === 'PUBLISHED';
+            const scroller = earningsScroll();
+            const scroll = scroller?.scrollTop || 0;
+            const expanded = content.querySelector('.earn-full')?.open;
+            last = data;
+            period.textContent = 'BBCA · ' + data.period;
+            panel.dataset.earnState = data.state;
+            earningsRenderReport(content, data);
+            if (expanded && content.querySelector('.earn-full')) content.querySelector('.earn-full').open = true;
+            if (scroller) scroller.scrollTop = scroll;
+            if (announced) notice.textContent = 'Laporan BBCA sudah terbit';
+        };
+        panel.earningsRefresh();
+    }
+
+    function earningsRenderReport(content, data) {
+        const ready = data.state === 'PUBLISHED';
+        const state = node('div', 'earn-state');
+        if (!ready) state.append(node('span', 'change-pill', 'Terjadwal'));
+        state.append(node('strong', '', 'Terbit ' + earningsWhen(data.releaseAt)));
+        if (!ready) state.append(node('small', '', 'Waktu game'));
+        content.replaceChildren(state);
+        const period = values => values && {
+            ...values, marginPct: earningsDecimal(values.revenueRaw) && earningsDecimal(values.netProfitRaw)
+                ? values.marginPct : null
+        };
+        const comparison = period(data.comparison);
+        const actual = period(data.actual);
+        const fields = [['revenueRaw', 'Pendapatan'], ['netProfitRaw', 'Laba bersih'], ['marginPct', 'Margin laba bersih']];
+        const metrics = node('section', 'earn-metrics');
+        const change = data.change || {};
+        const comparable = field => earningsDecimal(actual?.[field]) && earningsDecimal(comparison?.[field]);
+        const contrasts = comparable('revenueRaw') && comparable('marginPct')
+            && earningsDecimal(change.revenuePct) && earningsDecimal(change.marginPoints)
+            && Number(change.revenuePct) > 0 && Number(change.marginPoints) < 0;
+        const title = node('h3', '', !ready ? 'Kuartal sebelumnya · ' + data.comparisonPeriod
+            : contrasts ? 'Pendapatan naik, margin turun' : 'Hasil kuartal · ' + data.period);
+        if (!ready || !comparison) metrics.append(title);
+        if (!comparison) metrics.append(node('p', 'earn-missing', 'Data kuartal pembanding belum tersedia.'));
+        if (ready || comparison) {
+            if (ready && comparison) {
+                const summary = node('div', 'earn-highlights');
+                summary.append(
+                    earningsHighlight('Pendapatan', earningsRupiah(actual?.revenueRaw, true)),
+                    earningsHighlight('Margin laba bersih', earningsPct(actual?.marginPct))
+                );
+                metrics.append(summary,title);
+            }
+            for (const [field, label] of fields) {
+                const percent = field === 'marginPct';
+                const format = value => percent ? earningsPct(value) : earningsRupiah(value, true);
+                const row = node('div', 'earn-metric');
+                row.dataset.earnMetric = field;
+                row.append(node('span', '', label), earningsNumberNode('strong', format((ready ? actual : comparison)?.[field])));
+                if (ready && comparison) {
+                    row.append(earningsNumberNode('small', 'Sebelumnya ' + format(comparison[field])));
+                    const key = {revenueRaw:'revenuePct', netProfitRaw:'netProfitPct', marginPct:'marginPoints'}[field];
+                    const available = comparable(field);
+                    const delta = available && earningsDelta(change[key], percent ? ' poin persentase' : '%');
+                    const difference = field === 'netProfitRaw' && earningsDecimal(change.netProfitDeltaRaw);
+                    if (delta) row.append(delta);
+                    else if (available && difference) {
+                        const old = earningsDecimal(comparison.netProfitRaw).negative;
+                        const current = earningsDecimal(actual.netProfitRaw).negative;
+                        const context = old && !current ? 'Dari rugi ke laba'
+                            : !old && current ? 'Dari laba ke rugi' : 'Selisih laba/rugi';
+                        row.append(earningsNumberNode('small', context + ' · ' + earningsRupiah(change.netProfitDeltaRaw)));
+                    } else row.append(node('small', '', !available || change[key] != null
+                        || (field === 'netProfitRaw' && change.netProfitDeltaRaw != null)
+                        ? 'Belum tersedia' : 'Belum dapat dibandingkan'));
+                }
+                metrics.append(row);
+            }
+            const full = node('details', 'earn-full');
+            full.append(node('summary', '', 'Rincian nominal rupiah'));
+            for (const [label, values] of [[data.period, actual], [data.comparisonPeriod, comparison]]) {
+                if (!values) continue;
+                full.append(node('h4', '', label));
+                for (const [field, name] of fields.slice(0, 2)) {
+                    const group = node('div', 'earn-metric');
+                    const formatted = earningsRupiah(values[field]);
+                    const amount = earningsNumberNode('strong', formatted);
+                    amount.title = formatted;
+                    group.append(node('span', '', name), amount);
+                    full.append(group);
+                }
+            }
+            metrics.append(full);
+        }
+        if (ready && contrasts && comparable('netProfitRaw') && earningsDecimal(change.netProfitPct)
+                && Number(change.netProfitPct) > 0) metrics.append(node('p', 'earn-explain',
+            'Laba bersih naik lebih lambat daripada pendapatan. Karena itu, bagian pendapatan yang menjadi laba turun.'));
+        content.append(metrics);
+    }
+
+    function earningsHighlight(label, value) {
+        const group = node('div');
+        group.append(node('span', '', label), earningsNumberNode('strong', value));
+        return group;
+    }
+
+
     function showFlow(title, isolated = false) {
         stopUiMotion();
         flowPanel?.disposeChart?.();
@@ -6086,11 +6487,11 @@
         } catch (error) { flowText(panel, 'Indeks gagal dimuat', error.message); }
     }
 
-    function openInstrumentDetail(stock) {
+    function openInstrumentDetail(stock, restoredFundTab = 'ringkasan') {
         const panel = showFlow(stock.ticker);
         if (clockSyncRunning) {
             flowText(panel, 'Emiten', 'Menyelaraskan progres…');
-            clockSyncPromise.then(() => { if (panel.isConnected) openInstrumentDetail(stock); })
+            clockSyncPromise.then(() => { if (panel.isConnected) openInstrumentDetail(stock, restoredFundTab); })
                 .catch(error => { if (panel.isConnected) flowText(panel, 'Gagal menyelaraskan progres', error.message); });
             return;
         }
@@ -6316,6 +6717,10 @@
                 b.setAttribute('aria-pressed', String(active));
             });
             fundContent.replaceChildren();
+            if (stock.id === EARNINGS_ISSUER && ['ringkasan', 'keuangan'].includes(tabId))
+                earningsEntry(fundContent, 'market', () => openInstrumentDetail(stock, tabId));
+            if (stock.id === EARNINGS_ISSUER && tabId === 'keuangan' && fundContent.querySelector('.earn-entry'))
+                fundContent.append(node('p', 'earn-source-note', 'Fundamental berjalan · Angka di bawah mengikuti harga saham saat ini.'));
 
             if (tabId === 'ringkasan') {
                 if (companyProfile) {
@@ -6383,14 +6788,14 @@
 
         fundContainer.append(fundNav, fundContent);
         panel.appendChild(fundContainer);
-        renderFundTab('ringkasan');
+        renderFundTab(restoredFundTab);
 
         const issuerNews = node('section', 'card issuer-news');
         issuerNews.append(node('h2', 'card-title', 'Berita terkait'));
         try {
             const feed = JSON.parse(bridge.getResearchFeed());
             if (feed.success === false || !Array.isArray(feed.news)) throw new Error(feed.message || 'Berita belum dapat dimuat.');
-            const related = feed.news.filter(news => news.relatedTicker === stock.ticker || news.affectedSector === stock.sector);
+            const related = feed.news.filter(news => !news.releaseId && (news.relatedTicker === stock.ticker || news.affectedSector === stock.sector));
             rememberNews(related);
             if (!related.length) emptyState(issuerNews, 'Belum ada berita terkait', 'Berita yang sudah tersedia akan muncul di sini.');
             related.forEach(news => {
@@ -6648,27 +7053,29 @@
         }
     }
 
-    function appendCorporateOffers(panel) {
-        const section=node('section','card'); section.append(node('h2','','Rights issue & tender')); panel.append(section);
+    function appendCorporateOffers(panel, returnTo, issuerId = null) {
+        const section=node('section','corporate-group-body'); panel.append(section);
         try {
             const data=bridgeResult('corporateOfferAction',JSON.stringify({action:'list'}));
-            if (!(data.offers || []).length) emptyState(section,'Belum ada penawaran','Penawaran korporasi yang tersedia akan muncul di sini.');
-            (data.offers || []).forEach(offer=>{
+            const offers = (data.offers || []).filter(offer => !issuerId || offer.instrumentId === issuerId);
+            if (!offers.length) emptyState(section,'Belum ada penawaran','Penawaran korporasi yang tersedia akan muncul di sini.');
+            offers.forEach(offer=>{
                 const card=node('article','card'); section.append(card);
-                const names={RIGHTS_ISSUE:'Rights issue',BUYBACK_TENDER:'Tender buyback',MERGER_TENDER:'Tender merger'};
+                const names={RIGHTS_ISSUE:'Hak tebus saham baru',BUYBACK_TENDER:'Pembelian kembali saham',MERGER_TENDER:'Penawaran merger'};
                 card.append(node('h3','',`${names[offer.kind] || offer.kind} · ${offer.instrumentId}`));
                 flowText(card,'Status',({UPCOMING:'Belum dibuka',OPEN:'Dibuka',CLOSED:'Ditutup'})[offer.status] || offer.status);
-                flowText(card,'Record date',offer.recordDate); flowText(card,'Batas partisipasi',offer.deadline); flowText(card,'Penyelesaian',offer.settlementDate);
+                flowText(card,'Tanggal pencatatan',offer.recordDate); flowText(card,'Batas partisipasi',offer.deadline); flowText(card,'Penyelesaian',offer.settlementDate);
                 flowText(card,'Hak tersedia',offer.availableShares == null ? offer.entitledShares : offer.availableShares);
                 if (offer.kind === 'MERGER_TENDER') flowText(card,'Konversi',`${offer.targetInstrumentId || offer.targetInstrument} · rasio ${offer.exchangeRatio}`);
                 else flowText(card,offer.kind === 'RIGHTS_ISSUE' ? 'Harga tebus / saham' : 'Harga tender / saham',`${offer.currency || 'IDR'} ${offer.cashPrice}`);
-                flowButton(card,'Lihat penawaran',()=>openCorporateOfferDetail(offer));
+                flowButton(card,'Lihat penawaran',()=>openCorporateOfferDetail(offer,returnTo));
             });
         } catch(error) { flowText(section,'Penawaran belum dapat dimuat',error.message); }
     }
 
-    function openCorporateOfferDetail(offer) {
+    function openCorporateOfferDetail(offer, returnTo) {
         const panel=showFlow(`Penawaran · ${offer.instrumentId}`);
+        panel.returnTo = returnTo;
         flowText(panel,'Jenis',({RIGHTS_ISSUE:'Rights issue',BUYBACK_TENDER:'Tender buyback',MERGER_TENDER:'Tender merger'})[offer.kind] || offer.kind);
         flowText(panel,'Hak tercatat',offer.entitledShares); flowText(panel,'Hak terpakai',offer.usedShares || 0);
         flowText(panel,'Batas partisipasi',offer.deadline); flowText(panel,'Penyelesaian',offer.settlementDate);
@@ -6681,7 +7088,7 @@
                 const request={action:'preview',offerId:offer.id || offer.offerId,shares:Number(input.value)};
                 const quote=bridgeResult('corporateOfferAction',JSON.stringify(request));
                 commandReview('Review partisipasi korporasi',quote,[['Instrumen',offer.instrumentId],['Jumlah saham',request.shares],['Nilai kas',`${quote.currency || 'IDR'} ${quote.amount || quote.reservedCash || '0'}`],['Penyelesaian',offer.settlementDate]],
-                    requestId=>bridge.corporateOfferAction(JSON.stringify(Object.assign({},request,{action:'participate',requestId}))),openCorporateActionModal);
+                    requestId=>bridge.corporateOfferAction(JSON.stringify(Object.assign({},request,{action:'participate',requestId}))),returnTo);
             } catch(error) { status.textContent=error.message; }
         });
         if (offer.status !== 'OPEN' || Number(offer.availableShares) <= 0) { review.disabled=true; status.textContent=offer.status !== 'OPEN' ? 'Partisipasi hanya tersedia selama jendela penawaran terbuka.' : 'Tidak ada hak partisipasi yang tersedia pada penawaran ini.'; }
@@ -6693,59 +7100,523 @@
             if (receipt.status === 'RESERVED' && offer.status === 'OPEN') flowButton(card,'Batalkan partisipasi',()=>{
                 try {
                     bridgeResult('corporateOfferAction',JSON.stringify({action:'cancel',requestId:receipt.requestId}));
-                    refreshSnapshot(); openCorporateActionModal();
+                    refreshSnapshot(); returnTo();
                 } catch(error) { status.textContent=error.message; }
             });
         });
     }
 
-    async function openCorporateActionModal(highlightAgendaId) {
+    function gameWib(timestamp) {
+        return timestamp == null ? null : new Date(timestamp).toLocaleString('id-ID', {timeZone: 'Asia/Jakarta'}) + ' WIB';
+    }
+
+    function shareCount(amount) {
+        return amount == null ? 'Belum tersedia' : Number(amount).toLocaleString('id-ID') + ' saham';
+    }
+
+    function openCompanyInsolvency(company, review = null, confirmed = false, returnTo = null) {
+        if (deferViewRead(openCompanyInsolvency, ...arguments)) return;
+        const panel = showFlow(confirmed ? 'Konfirmasi pengajuan pailit' : 'Pengajuan pailit', true);
+        panel.returnTo = confirmed ? () => openCompanyInsolvency(company, null, false, returnTo)
+            : returnTo || (() => openCompanyDetailModal(company, 'keuangan'));
+        try {
+            review ||= bridgeResult('previewCompanyInsolvency', company.id);
+            const receipt = review.receipt;
+            const financials = receipt?.review || review;
+            const compact = !receipt && String(company.sector || company.sectorModel || '').toUpperCase() === 'RITEL';
+            const card = node('section', 'card');
+            if (compact) {
+                panel.classList.add('tycoon-flow', 'retail-insolvency');
+                const identity = node('div', 'retail-identity');
+                const name = node('div');
+                name.append(node('small', '', 'Usaha / Ritel'), node('h2', '', company.name));
+                identity.append(companyArt('RITEL'), name);
+                card.append(identity);
+            } else card.append(node('h2', 'card-title', company.name));
+            panel.append(card);
+            const status = receipt ? receipt.status === 'CLOSED' ? 'Usaha ditutup' : 'Dalam penyelesaian'
+                : review.eligible ? 'Memenuhi syarat' : 'Belum memenuhi syarat';
+            const details = compact ? node('details', 'insolvency-details') : card;
+            if (compact) {
+                card.append(node('p', 'insolvency-status', status));
+                const amounts = node('div', 'insolvency-amounts');
+                for (const [key, label] of [['dueLiabilities', 'Kewajiban jatuh tempo'], ['availableCash', 'Kas tersedia']]) {
+                    const value = formatMoney(financials[key]);
+                    const row = flowText(amounts, label, value);
+                    row.classList.toggle('long-amount', value.length > 15);
+                }
+                card.append(amounts);
+                details.append(node('summary', '', 'Rincian keuangan'));
+            } else flowText(card, 'Status', status);
+            flowText(details, 'Data ditinjau', gameWib(financials.asOf));
+            for (const [key, label] of [['availableCash', 'Kas tersedia'], ['assetEstimate', 'Estimasi aset di luar kas'],
+                ['dueLiabilities', 'Kewajiban jatuh tempo'], ['totalLiabilities', 'Total kewajiban'], ['payrollArrears', 'Tunggakan gaji']]) {
+                if (!compact || !['availableCash', 'dueLiabilities'].includes(key))
+                    flowText(details, label, formatMoney(financials[key]));
+            }
+            if (!receipt) {
+                flowText(details, 'Jatuh tempo tertua terverifikasi', gameWib(financials.oldestVerifiedDueAt));
+                if (compact) card.append(details);
+                const requirements = node('section', compact ? 'insolvency-terms' : 'card');
+                requirements.append(node('h2', 'card-title', 'Syarat pengajuan'));
+                flowText(requirements, 'Tunggakan minimal 3 hari game', !review.dueDatesVerified ? 'Tanggal belum terverifikasi'
+                    : review.agedArrears ? 'Terpenuhi' : 'Belum terpenuhi');
+                flowText(requirements, 'Kas kurang untuk tagihan jatuh tempo', review.cashShortfall ? 'Terpenuhi' : 'Belum terpenuhi');
+                flowText(requirements, 'Kas dan aset kurang untuk semua utang', review.balanceSheetDeficit ? 'Terpenuhi' : 'Belum terpenuhi');
+                card.append(requirements);
+            } else {
+                flowText(card, 'Bukti pengajuan', receipt.requestId);
+                flowText(card, 'Diajukan', gameWib(receipt.acceptedAt));
+                flowText(card, 'Mulai penyelesaian', gameWib(receipt.startsAt));
+                if (receipt.realizations?.length) {
+                    const sales = node('details', 'card');
+                    sales.append(node('summary', '', 'Realisasi aset dan konversi kas'));
+                    for (const item of receipt.realizations) {
+                        const value = item.instrumentId ? `${shareCount(item.shares)} · ${formatMoney(item.net, item.currency)} bersih`
+                            : `${formatMoney(item.usd, 'USD')} → ${formatMoney(item.idrNet)} bersih`;
+                        flowText(sales, item.instrumentId || 'Konversi kas', `${value} · ${gameWib(item.timestamp)}`);
+                    }
+                    card.append(sales);
+                }
+                if (receipt.outcome) {
+                    const outcome = receipt.outcome;
+                    flowText(card, 'Ditutup', gameWib(outcome.closedAt));
+                    flowText(card, 'Gaji dibayar', formatMoney(outcome.payrollPaid));
+                    flowText(card, 'Sisa gaji tercatat', formatMoney(outcome.payrollUnpaid));
+                    for (const loan of outcome.loanPayments || [])
+                        flowText(card, loan.loanId, `Dibayar ${formatMoney(loan.paid)} · Sisa tercatat ${formatMoney(loan.unpaid)}`);
+                    flowText(card, 'Sisa kas untuk pemilik', formatMoney(outcome.ownerSurplus));
+                }
+                flowButton(panel, 'Perbarui status', () => openCompanyInsolvency(company, null, false, returnTo));
+            }
+            for (const reason of review.blockers || []) flowText(card, 'Status pemeriksaan', reason);
+            if (review.unsupportedAssets?.length) flowText(card, 'Aset perlu diperiksa', review.unsupportedAssets.join(', '));
+            if (review.unsupportedClaims?.length) flowText(card, 'Klaim perlu diperiksa', review.unsupportedClaims.join(', '));
+            if (receipt) return;
+            const risk = node('section', compact ? 'card insolvency-risk' : 'card');
+            risk.append(node('h2', 'card-title', 'Dampak jika diajukan'));
+            flowText(risk, 'Penjelasan', compact
+                ? 'Pengajuan bersifat final. Operasi berhenti saat pengajuan tercatat. Mulai tengah malam WIB berikutnya, aset dijual sesuai likuiditas. Kas membayar gaji dahulu, lalu pinjaman usaha secara proporsional. Sisa klaim dicatat untuk usaha. Sisa kas kembali ke pemilik.'
+                : 'Operasi berhenti saat pengajuan tercatat dan pengajuan bersifat final. Mulai tengah malam WIB berikutnya, aset direalisasi sesuai likuiditas. Kas membayar gaji terlebih dahulu, lalu pinjaman usaha dibayar proporsional. Sisa klaim dicatat untuk usaha dan sisa kas setelah pembayaran kembali ke pemilik.');
+            flowText(risk, 'Biaya pengajuan', 'Rp0');
+            flowText(risk, 'Reputasi', 'Tanpa pengurangan tambahan');
+            panel.append(risk);
+            if (compact && review.eligible) {
+                risk.tabIndex = -1;
+                const jump = node('button', 'insolvency-jump', 'Tinjau dampak pengajuan');
+                jump.type = 'button';
+                jump.onclick = () => {
+                    risk.focus({preventScroll:true});
+                    risk.scrollIntoView({block:'start'});
+                };
+                card.insertBefore(jump, details);
+            }
+            if (!review.eligible) {
+                flowButton(panel, 'Kembali ke keuangan usaha', () => closeFlow());
+                return;
+            }
+            if (!confirmed) {
+                flowButton(panel, 'Lanjut ke konfirmasi', () => openCompanyInsolvency(company, review, true, returnTo));
+                return;
+            }
+            const request = JSON.stringify({companyId: company.id, version: review.version,
+                requestId: `PAILIT-${Date.now()}-${Math.random().toString(36).slice(2,10)}`});
+            const error = node('p', 'portrait-warning');
+            error.setAttribute('role', 'alert');
+            panel.append(error);
+            flowButton(panel, 'Konfirmasi dan ajukan pailit', () => {
+                try {
+                    const result = JSON.parse(bridge.submitCompanyInsolvency(request));
+                    if (result.status === 'REVIEW_REQUIRED') {
+                        openCompanyInsolvency(company, result.preview, false, returnTo);
+                        if (flowPanel) {
+                            const notice = flowText(flowPanel, 'Tinjauan diperbarui', 'Kondisi usaha berubah. Periksa kembali sebelum mengajukan.');
+                            notice.setAttribute('role', 'status');
+                        }
+                    } else if (!result.success) throw new Error(result.message || 'Pengajuan belum terkonfirmasi');
+                    else {
+                        refreshSnapshot();
+                        openCompanyInsolvency(company, {...review, receipt: result, eligible: false}, false, returnTo || loadFirmaView);
+                    }
+                } catch (failure) { error.textContent = failure.message; }
+            });
+            flowButton(panel, 'Batalkan konfirmasi', () => closeFlow());
+        } catch (error) {
+            flowText(panel, 'Tinjauan belum dapat dimuat', error.message);
+            flowButton(panel, 'Coba lagi', () => openCompanyInsolvency(company, null, false, returnTo));
+        }
+    }
+
+    function openShareholderRights() {
+        if (deferViewRead(openShareholderRights)) return;
+        renderShareholderRights(showFlow('Hak Pemegang Saham'), openShareholderRights);
+    }
+
+    function renderShareholderRights(panel, returnTo) {
+        const personal = latestSnapshot?.personalAccount;
+        if (!personal?.id) return;
+        try {
+            const positions = bridgeResult('getPortfolio',personal.id).positions || [];
+            const shares = positions.filter(position => position.exchange === 'IDX' || position.exchange === 'US');
+            const held = new Set(shares.map(position => position.instrumentId || `${position.exchange}:${position.ticker}`));
+            const agendas = bridgeResult('getShareholderAgendas').filter(a => held.has(a.instrumentId) || a.hasVoted || a.entitledShares > 0);
+            const overview = node('section','card rights-overview');
+            if (!panel.matches('.flow-content')) overview.append(node('h2','card-title','Hak Pemegang Saham'));
+            overview.append(node('p','caption',personal.name));
+            const metrics = node('dl','review-metrics');
+            for (const [label,value] of [['Emiten dimiliki',shares.length],['Agenda bisa dipilih',agendas.filter(item => item.canVote).length]]) {
+                const metric = node('div');
+                metric.append(node('dt','',label),node('dd','',value));
+                metrics.append(metric);
+            }
+            overview.append(metrics);
+            panel.append(overview);
+            const rights = node('section','card rights-list');
+            rights.append(node('h2','card-title','Agenda RUPS'));
+            if (!agendas.length) emptyState(rights,'Belum ada agenda untuk saham kamu','Hak suara mengikuti tanggal pencatatan.');
+            agendas.forEach(agenda => {
+                const status = agenda.hasVoted ? 'Sudah memilih' : agenda.canVote ? 'Bisa memilih'
+                    : agenda.isClosed ? 'Selesai' : 'Belum bisa memilih';
+                const row = node('button','timeline-row review-register-row');
+                row.type = 'button';
+                const name = node('span');
+                name.append(node('strong','',agenda.instrumentId || agenda.ticker),node('small','',agenda.title),
+                    node('small','',Number(agenda.entitledShares).toLocaleString('id-ID') + ' saham tercatat'));
+                row.append(name,node('span','review-status',status));
+                row.onclick = () => openCorporateActionModal(agenda.id,returnTo);
+                rights.append(row);
+            });
+            flowButton(rights,'Buka dividen, penawaran saham dan agenda',() => openCorporateActionModal(null,returnTo));
+            panel.append(rights);
+            const card = node('section','card rights-list');
+            card.append(node('h2','card-title','Saham yang kamu pegang'));
+            if (!shares.length) emptyState(card,'Belum ada saham','Saham yang kamu miliki akan tampil di sini.');
+            const list = node('ul','rights-share-list');
+            shares.forEach(position => {
+                const row = node('li');
+                const id = position.instrumentId || `${position.exchange}:${position.ticker}`;
+                const button = flowButton(row, `${position.ticker} · ${position.exchange} · ${shareCount(position.quantity)}`,
+                    () => openIssuerRights(id, () => {
+                        returnTo();
+                        document.querySelector(`[data-issuer-rights="${CSS.escape(id)}"]`)?.focus();
+                    }));
+                button.dataset.issuerRights = id;
+                list.append(row);
+            });
+            card.append(list);
+            panel.append(card);
+        } catch(error) { flowText(panel,'Data hak belum tersedia',error.message); }
+    }
+
+    function openIssuerRights(id, returnTo, selected = 'ownership', focusTab = false) {
+        if (deferViewRead(openIssuerRights, ...arguments)) return;
+        const ticker = id.split(':')[1];
+        const compact = id === 'IDX:BBCA';
+        const panel = showFlow(ticker + ' · Hak Pemegang Saham');
+        if (compact) {
+            panel.classList.add('tycoon-flow', 'bbca-rights');
+            panel.querySelector('h1').replaceChildren(createIssuerLogo({id}), node('strong', '', ticker),
+                node('span', 'rights-title', 'Hak pemegang saham'));
+        }
+        panel.returnTo = returnTo;
+        const back = () => openIssuerRights(id, returnTo, selected);
+        const nav = node('nav', 'company-local-nav issuer-rights-nav');
+        nav.setAttribute('aria-label', 'Detail hak emiten');
+        const content = node('section', 'card');
+        panel.append(nav, content);
+        const tabs = [['ownership', 'Kepemilikan'], ['actions', 'RUPS & Aksi'], ['history', 'Riwayat']];
+        for (const [key, label] of tabs) {
+            const button = node('button', 'subtab-pill' + (key === selected ? ' active' : ''), label);
+            button.setAttribute('aria-pressed', String(key === selected));
+            button.onclick = () => openIssuerRights(id, returnTo, key, true);
+            nav.append(button);
+        }
+        if (compact && focusTab)
+            nav.querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
+        const kindLabel = {
+            SHAREHOLDER_MEETING: 'RUPS', CASH_DIVIDEND: 'Dividen tunai', STOCK_SPLIT: 'Pemecahan saham',
+            IPO: 'IPO', RIGHTS_ISSUE: 'Penawaran hak beli', MATCHED_TRADE: 'Transaksi tercatat',
+            DIVIDEND_RECEIVED: 'Dividen diterima', RIGHTS_EXERCISED: 'Hak beli digunakan', RIGHTS_EXPIRED: 'Hak beli kedaluwarsa'
+        };
+        try {
+            if (selected === 'history') {
+                const {changes, firstRetainedAt} = bridgeResult('getIssuerOwnershipHistory', id);
+                const {history} = bridgeResult('getIssuerRightsHistory', id);
+                content.append(node('h2', 'card-title', 'Perubahan kepemilikan'));
+                flowText(content, 'Keterangan', 'Riwayat hanya mencakup transaksi dan bukti aksi korporasi yang masih tersimpan.');
+                if (firstRetainedAt != null) flowText(content, 'Transaksi tersimpan sejak', gameWib(firstRetainedAt));
+                if (!changes.length) flowText(content, 'Riwayat kepemilikan', 'Belum ada perubahan yang dapat ditampilkan');
+                for (const change of changes) {
+                    flowText(content, kindLabel[change.type] || 'Aksi kepemilikan', change.type === 'MATCHED_TRADE'
+                        ? `${change.buyer || 'Pembeli tidak ditampilkan'} membeli ${shareCount(change.shares)} dari ${change.seller || 'penjual yang tidak ditampilkan'}`
+                        : `${change.holder || 'Pemegang tercatat'} · ${change.shareDelta > 0 ? '+' : ''}${shareCount(change.shareDelta)}`);
+                    flowText(content, 'Waktu', gameWib(change.timestamp) || change.executionDate);
+                }
+                content.append(node('h2', 'card-title', 'Hak yang kamu terima'));
+                if (!history.length) flowText(content, 'Bukti hak', 'Belum ada bukti hak untuk akun pribadi');
+                for (const item of history) {
+                    const values = [gameWib(item.timestamp) || item.executionDate];
+                    if (item.shares != null) values.push(shareCount(item.shares));
+                    if (item.amount != null) values.push(formatMoney(item.amount, item.currency));
+                    if (item.sharesBefore != null && item.sharesAfter != null)
+                        values.push(`${shareCount(item.sharesBefore)} → ${shareCount(item.sharesAfter)}`);
+                    else if (item.ratio != null) values.push(`Rasio ${item.ratio}`);
+                    flowText(content, kindLabel[item.type] || 'Bukti aksi korporasi', values.filter(Boolean).join(' · '));
+                }
+                return;
+            }
+            if (selected === 'actions') {
+                const {calendar} = bridgeResult('getIssuerRightsHistory', id);
+                content.append(node('h2', compact && calendar.length ? 'sr-only' : 'card-title',
+                    compact ? 'Agenda emiten' : 'Kalender RUPS dan aksi korporasi'));
+                if (!calendar.length) flowText(content, 'Jadwal', 'Belum ada agenda atau aksi untuk emiten ini');
+                const statuses = {UPCOMING: 'Terjadwal', OPEN: 'Terbuka', CLOSED: 'Selesai', EXECUTED: 'Terlaksana',
+                    CANCELLED: 'Dibatalkan', OFFERING: 'Penawaran dibuka', SETTLED: 'Diselesaikan', EXPIRED: 'Kedaluwarsa'};
+                for (const event of calendar) {
+                    const card = node('article', compact ? 'card issuer-agenda' : 'card');
+                    const status = statuses[event.status] || 'Lihat detail';
+                    if (compact) card.append(node('p', 'agenda-status', status));
+                    card.append(node('h3', '', event.title || kindLabel[event.type] || 'Aksi emiten'));
+                    const date = value => compact && /^\d{4}-\d{2}-\d{2}$/.test(value)
+                        ? new Date(value + 'T00:00:00Z').toLocaleDateString('id-ID', {day:'numeric', month:'short', year:'numeric', timeZone:'UTC'})
+                        : value;
+                    if (!compact) flowText(card, 'Status', status);
+                    if (compact && event.deadline) flowText(card, 'Tenggat', date(event.deadline));
+                    if (event.recordingDate) flowText(card, 'Tanggal pencatatan', date(event.recordingDate));
+                    if (!compact && event.deadline) flowText(card, 'Tenggat', event.deadline);
+                    if (event.executionDate) flowText(card, 'Pelaksanaan', date(event.executionDate));
+                    if (event.recordedShares != null) flowText(card, 'Saham tercatat', shareCount(event.recordedShares));
+                    if (event.entitledShares != null) flowText(card, 'Hak beli tercatat', shareCount(event.entitledShares));
+                    if (event.availableShares != null) flowText(card, 'Hak beli tersisa', shareCount(event.availableShares));
+                    if (event.status === 'CLOSED' && event.result)
+                        flowText(card, 'Hasil', event.result === 'APPROVED' ? 'Disetujui' : 'Ditolak');
+                    const meeting = event.type === 'SHAREHOLDER_MEETING';
+                    const offer = ['RIGHTS_ISSUE', 'BUYBACK_TENDER', 'MERGER_TENDER'].includes(event.type);
+                    flowButton(card, meeting ? event.canVote ? 'Buka agenda dan pilih suara' : compact ? 'Detail agenda' : 'Buka detail agenda'
+                            : compact ? 'Detail aksi' : 'Buka aksi korporasi',
+                        () => openCorporateActionModal(meeting ? event.id : null, back, offer, id));
+                    content.append(card);
+                }
+                appendIssuerWatch(content, id, compact ? nav : null);
+                return;
+            }
+            const snapshot = bridgeResult('getIssuerOwnership', id);
+            content.append(node('h2', 'card-title', 'Posisi kepemilikanmu'));
+            const percent = value => Number(value).toLocaleString('id-ID', {maximumFractionDigits: 8}) + '%';
+            flowText(content, 'Saham pribadi', shareCount(snapshot.personalShares));
+            flowText(content, 'Kepemilikan', snapshot.sharesOutstanding > 0 ? percent(100 * snapshot.personalShares / snapshot.sharesOutstanding) : null);
+            flowText(content, 'Peringkat', snapshot.personalRank ?? 'Menunggu registri lengkap');
+            flowText(content, 'Hak suara', 'Satu saham berhak pada tanggal pencatatan memberi satu suara. Jumlah suara bisa berbeda untuk tiap agenda.');
+            const rights = node('details', 'card');
+            rights.append(node('summary', '', 'Hak dan ambang kepemilikan'));
+            content.append(rights);
+            if (snapshot.rights?.available) {
+                for (const [label, field, kind] of [
+                    ['Ajukan agenda · 5%', 'agendaShortfall', 'AGENDA'],
+                    ['Minta RUPS luar biasa · 25%', 'extraordinaryShortfall', 'EXTRAORDINARY'],
+                    ['Status pemegang kendali · >50%', 'controlShortfall', null]
+                ]) {
+                    const shortfall = snapshot.rights[field];
+                    flowText(rights, label, shortfall > 0 ? `Perlu ${shareCount(shortfall)} lagi` : 'Ambang tercapai');
+                    if (shortfall === 0 && kind)
+                        flowButton(rights, label.split(' · ')[0], () => openShareholderProposal(id, kind, snapshot.rights.nextRecordingDate, back));
+                }
+                flowText(rights, 'Penjelasan', 'Ambang memakai saham beredar dan kepemilikan akun pribadi saat mengajukan. Status kendali berlaku untuk resolusi mayoritas sederhana.');
+            } else flowText(rights, 'Status', 'Ambang hak belum tersedia untuk kondisi emiten ini');
+
+            const simulator = node('details', 'card');
+            simulator.append(node('summary', '', 'Simulasi tambah saham'));
+            const form = node('form');
+            const input = node('input', 'input-field');
+            input.id = 'issuer-simulation-lots';
+            input.type = 'number';
+            input.min = '1'; input.step = '1'; input.required = true; input.inputMode = 'numeric';
+            const label = node('label', '', 'Jumlah lot');
+            label.htmlFor = input.id;
+            const result = node('div');
+            result.setAttribute('role', 'status');
+            form.append(label, input, node('button', 'btn-secondary', 'Hitung simulasi'));
+            form.onsubmit = event => {
+                event.preventDefault();
+                result.replaceChildren();
+                try {
+                    const estimate = bridgeResult('previewIssuerOwnershipPurchase', id, input.value);
+                    flowText(result, 'Tambahan saham', shareCount(estimate.addedShares));
+                    flowText(result, 'Estimasi biaya termasuk fee', formatMoney(estimate.estimatedCost, estimate.currency));
+                    flowText(result, 'Kepemilikan setelah simulasi', percent(estimate.projectedPercent));
+                    for (const agenda of estimate.agendas.filter(item => !item.closed))
+                        flowText(result, `RUPS · ${agenda.recordingDate}`, agenda.recorded
+                            ? `${shareCount(agenda.recordedVotes)} sudah tercatat`
+                            : `Potensi ${shareCount(agenda.potentialVotes)} saat pencatatan`);
+                    flowText(result, 'Keterangan', 'Perkiraan pada harga referensi saat ini. Simulasi tidak memasang order.');
+                } catch (error) { flowText(result, 'Simulasi belum tersedia', error.message); }
+            };
+            simulator.append(form, result);
+            content.append(simulator);
+
+            const registry = node('section', 'card');
+            registry.append(node('h2', 'card-title', 'Daftar pemegang saham tercatat'));
+            flowText(registry, 'Saham beredar', shareCount(snapshot.sharesOutstanding));
+            flowText(registry, 'Saham tercatat', shareCount(snapshot.mappedShares));
+            flowText(registry, 'Akun tercatat di bawah 1%', shareCount(snapshot.recordedBelowDisclosureShares));
+            flowText(registry, 'Porsi ritel publik teridentifikasi', snapshot.recordedRetailShares == null ? null
+                : `${shareCount(snapshot.recordedRetailShares)} · ${percent(100 * snapshot.recordedRetailShares / snapshot.sharesOutstanding)}`);
+            flowText(registry, 'Saham belum terpetakan', shareCount(snapshot.unknownLegacyShares));
+            flowText(registry, 'Keterangan', 'Porsi ritel menunjukkan akun Investor Ritel Mandiri yang tercatat dan sudah termasuk dalam saham tercatat. Total porsi publik belum tersedia.');
+            const holders = snapshot.holders.filter(holder => !holder.isTreasury && (holder.meetsDisclosureThreshold || holder.isPersonalPlayer))
+                .sort((a, b) => b.quantity - a.quantity);
+            if (!holders.length) flowText(registry, 'Pemegang saham', 'Belum ada akun yang dapat ditampilkan');
+            for (const holder of holders) {
+                const title = holder.isPersonalPlayer ? `${holder.name} (kamu)` : holder.name;
+                flowText(registry, title, `${shareCount(holder.quantity)} · ${holder.percent == null ? 'Persentase belum tersedia' : percent(holder.percent)}`);
+                if (holder.meetsDisclosureThreshold)
+                    flowButton(registry, 'Buka profil ' + title, () => openIssuerHolder(id, holder.holderId, back));
+            }
+            content.append(registry);
+        } catch (error) {
+            flowText(content, 'Data emiten belum dapat dimuat', error.message);
+            flowButton(content, 'Coba lagi', back);
+        }
+    }
+
+    function appendIssuerWatch(content, id, nav) {
+        const watch = bridgeResult('getIssuerWatch', id);
+        const alerts = node('section', nav ? 'issuer-watch' : 'card');
+        if (!nav) {
+            alerts.append(node('h2', 'card-title', 'Pantauan emiten'));
+            flowText(alerts, 'Keterangan', 'Pantau perubahan pemegang saham utama, agenda baru, dan tenggat hak yang mendekat.');
+        }
+        const status = node('p');
+        status.setAttribute('role', 'status');
+        status.textContent = watch.enabled ? 'Pantauan aktif' : 'Pantauan nonaktif';
+        alerts.append(status);
+        const label = 'Pantau ' + id.split(':')[1];
+        const toggle = flowButton(alerts, nav ? 'Pantau' : label, () => {
+            if (nav && (clockSyncRunning || clockSyncBlocked)) return;
+            try {
+                watch.enabled = bridgeResult('setIssuerWatch', id, !watch.enabled).enabled;
+                status.textContent = watch.enabled ? 'Pantauan aktif' : 'Pantauan nonaktif';
+                toggle.setAttribute('aria-pressed', String(watch.enabled));
+            } catch (error) { status.textContent = error.message; }
+        });
+        toggle.setAttribute('aria-pressed', String(watch.enabled));
+        if (nav) {
+            toggle.setAttribute('aria-label', label);
+            toggle.querySelector('[aria-hidden]').remove();
+            nav.after(alerts);
+            flowPanel.updateIssuerWatchState = () => {
+                toggle.setAttribute('aria-disabled', String(clockSyncRunning || clockSyncBlocked));
+                status.textContent = clockSyncRunning ? 'Menyimpan progres…' : clockSyncBlocked ? 'Progres belum tersimpan'
+                    : watch.enabled ? 'Pantauan aktif' : 'Pantauan nonaktif';
+            };
+            flowPanel.updateIssuerWatchState();
+        } else content.append(alerts);
+        const events = nav && watch.events?.length ? node('section', 'card') : alerts;
+        if (events !== alerts) content.append(events);
+        for (const event of watch.events || []) flowText(events, event.title, event.text);
+    }
+
+    function openIssuerHolder(id, holderId, returnTo) {
+        if (deferViewRead(openIssuerHolder, ...arguments)) return;
+        const panel = showFlow('Profil pemegang saham');
+        panel.returnTo = returnTo;
+        try {
+            const holder = bridgeResult('getIssuerHolderProfile', id, holderId);
+            panel.append(node('h2', 'card-title', holder.name));
+            flowText(panel, 'Kepemilikan di emiten ini', shareCount(holder.shares));
+            panel.append(node('h2', 'card-title', 'Posisi tercatat'));
+            for (const position of holder.positions) flowText(panel, `${position.ticker} · ${position.sector}`, shareCount(position.shares));
+            panel.append(node('h2', 'card-title', 'Sektor dan aktivitas beli'));
+            for (const sector of holder.sectorCounts)
+                flowText(panel, sector.sector, `${sector.positions} posisi · ${sector.purchaseFills} transaksi beli tersimpan`);
+            panel.append(node('h2', 'card-title', 'Perubahan terakhir'));
+            if (!holder.recentTrades.length) flowText(panel, 'Aktivitas tersimpan', 'Belum ada transaksi yang dapat ditampilkan');
+            for (const trade of holder.recentTrades)
+                flowText(panel, trade.instrumentId, `${trade.shareDelta > 0 ? '+' : ''}${shareCount(trade.shareDelta)} · ${gameWib(trade.timestamp)}`);
+        } catch (error) { flowText(panel, 'Profil belum tersedia', error.message); }
+    }
+
+    function openShareholderProposal(id, kind, recordingDate, returnTo) {
+        const panel = showFlow(kind === 'AGENDA' ? 'Ajukan agenda RUPS' : 'Minta RUPS luar biasa', true);
+        panel.returnTo = returnTo;
+        flowText(panel, 'Penjelasan', 'Pengajuan membuka agenda untuk pemegang saham yang berhak. Hasil pemungutan suara menentukan apakah usulan disetujui.');
+        flowText(panel, 'Perkiraan tanggal pencatatan', recordingDate);
+        const form = node('form', 'card');
+        const title = node('input', 'input-field');
+        const resolution = node('textarea', 'input-field');
+        for (const [input, field, label, max] of [[title, 'proposal-title', 'Judul agenda', 80], [resolution, 'proposal-resolution', 'Usulan untuk diputuskan', 400]]) {
+            input.id = field; input.maxLength = max; input.required = true;
+            const caption = node('label', '', label);
+            caption.htmlFor = field;
+            form.append(caption, input);
+        }
+        const status = node('p');
+        status.setAttribute('role', 'alert');
+        const requestId = `PS05-${Date.now()}-${Math.random().toString(36).slice(2,10)}`;
+        form.append(node('button', 'btn-primary', 'Konfirmasi pengajuan RUPS'), status);
+        panel.append(form);
+        flowButton(panel, 'Batalkan pengajuan', () => closeFlow());
+        form.onsubmit = event => {
+            event.preventDefault();
+            try {
+                const result = bridgeResult('submitShareholderProposal', JSON.stringify({
+                    instrumentId: id, kind, requestId, title: title.value, resolution: resolution.value
+                }));
+                openCorporateActionModal(result.id, returnTo, false, id);
+            } catch (error) { status.textContent = error.message; }
+        };
+    }
+
+    async function openCorporateActionModal(highlightAgendaId, returnTo = null, showOffers = false, issuerId = null) {
         if (clockSyncRunning) {
             try { await clockSyncPromise; }
             catch (error) { return; }
         }
         const panel = showFlow('Aksi Korporasi & Voting RUPS');
-        flowText(panel, 'Aksi Korporasi', 'Jadwal dividen, pemecahan saham, dan hak suara RUPS.');
-
-        const corpSection = document.createElement('section');
-        corpSection.className = 'card';
-        const corpTitle = document.createElement('h2');
-        corpTitle.className = 'card-title';
-        corpTitle.textContent = 'Aksi korporasi terjadwal';
-        corpSection.append(corpTitle);
+        panel.returnTo = returnTo;
+        function group(title, opened = false) {
+            const disclosure = node('details','card corporate-group');
+            const label = node('summary','',title);
+            const content = node('div','corporate-group-body');
+            disclosure.open = opened;
+            disclosure.append(label,content);
+            panel.append(disclosure);
+            return content;
+        }
+        const corpSection = group('Dividen & aksi emiten', !highlightAgendaId && !showOffers);
 
         if (bridge.getCorporateActions) {
             try {
-                const actions = JSON.parse(bridge.getCorporateActions());
+                const actions = JSON.parse(bridge.getCorporateActions()).filter(act => !issuerId
+                    || (act.ticker.includes(':') ? act.ticker : `${act.currency === 'USD' ? 'US' : 'IDX'}:${act.ticker}`) === issuerId);
                 if (!actions.length) {
                     flowText(corpSection, 'Aksi', 'Belum ada aksi korporasi terjadwal.');
                 } else {
                     actions.forEach(act => {
-                        const row = document.createElement('div');
-                        row.style.borderBottom = '1px solid var(--divider)';
-                        row.style.padding = '8px 0';
-                        const valText = act.type === 'STOCK_SPLIT' ? `Rasio: ${act.valueOrRatio}` : `Nilai: ${act.valueOrRatio} ${act.currency || ''}`.trim();
-                        flowText(row, `${act.type} · ${act.ticker}`, valText);
-                        flowText(row, 'Jadwal', `Recording: ${act.recordingDate} | Eksekusi: ${act.executionDate}`);
-                        flowText(row, 'Status', act.isExecuted ? 'Sudah dieksekusi' : act.isCancelled ? 'Dibatalkan' : 'Menunggu tanggal eksekusi');
+                        const row = node('details','corporate-event');
+                        const title = node('summary','corporate-event-title');
+                        const action = {CASH_DIVIDEND:'Dividen tunai',STOCK_SPLIT:'Pemecahan saham'}[act.type] || 'Aksi emiten';
+                        const status = act.isCancelled ? 'Dibatalkan' : act.isExecuted ? 'Terlaksana' : 'Terjadwal';
+                        const identity = node('span');
+                        identity.append(node('strong','',act.ticker),node('small','',action));
+                        title.append(identity,node('span','review-status',status));
+                        row.append(title);
+                        flowText(row,act.type === 'STOCK_SPLIT' ? 'Rasio' : 'Nilai per saham',
+                            `${act.valueOrRatio} ${act.currency || ''}`.trim());
+                        flowText(row,'Tanggal pencatatan',act.recordingDate);
+                        flowText(row,'Tanggal pelaksanaan',act.executionDate);
                         corpSection.append(row);
                     });
                 }
             } catch (e) { flowText(corpSection, 'Gagal memuat aksi', e.message); }
         }
-        panel.append(corpSection);
-        appendCorporateOffers(panel);
-
-        const voteSection = document.createElement('section');
-        voteSection.className = 'card';
-        const voteTitle = document.createElement('h2');
-        voteTitle.className = 'card-title';
-        voteTitle.textContent = 'Agenda voting RUPS';
-        voteSection.append(voteTitle);
+        appendCorporateOffers(group('Hak tebus & tender',showOffers),
+            () => openCorporateActionModal(null,returnTo,true,issuerId), issuerId);
+        const voteSection = group('Agenda RUPS', Boolean(highlightAgendaId));
 
         if (bridge.getShareholderAgendas) {
             try {
-                const agendas = JSON.parse(bridge.getShareholderAgendas());
+                const agendas = JSON.parse(bridge.getShareholderAgendas()).filter(agenda => !issuerId || agenda.instrumentId === issuerId);
                 if (!agendas.length) {
                     flowText(voteSection, 'Agenda', 'Belum ada agenda RUPS yang aktif.');
                 } else {
@@ -6756,18 +7627,28 @@
                         const h = document.createElement('h3');
                         h.textContent = `${ag.ticker} · ${ag.title}`;
                         card.append(h);
-                        flowText(card, 'Resolusi', ag.resolutionText);
-                        flowText(card, 'Recording date', ag.recordingDate);
+                        flowText(card, 'Resolusi', ag.instrumentId === 'IDX:BBCA'
+                            ? ag.resolutionText?.replace('hak recording date', 'hak pada tanggal pencatatan')
+                            : ag.resolutionText);
+                        const today = gameDateKey(Number(latestSnapshot?.clock?.timestamp) || anchorGameTimestamp);
+                        flowText(card, 'Tanggal pencatatan', ag.recordingDate);
                         flowText(card, 'Tenggat voting', ag.deadline);
-                        flowText(card, 'Hak suara tercatat', ag.entitledShares == null ? 'Belum ditetapkan' : ag.entitledShares);
-                        if (ag.closed || ag.isClosed) { flowText(card,'Hasil',ag.result); flowText(card,'Konsekuensi',ag.consequence); }
+                        flowText(card, 'Hak suara tercatat', today < ag.recordingDate || ag.entitledShares == null
+                            ? 'Belum ditetapkan' : shareCount(ag.entitledShares));
+                        if (ag.closed || ag.isClosed) {
+                            flowText(card, 'Hasil', ag.result === 'APPROVED' ? 'Disetujui' : 'Ditolak');
+                            if (!ag.id.startsWith('RUPS-PLAYER-')) flowText(card, 'Konsekuensi', ag.consequence);
+                        }
                         flowText(card, 'Hasil suara sementara', `Setuju: ${ag.votesFor} | Tolak: ${ag.votesAgainst} | Abstain: ${ag.votesAbstain}`);
-                        flowText(card, 'Status partisipasi', ag.hasVoted ? 'Sudah memberikan suara' : 'Belum memberikan suara');
+                        flowText(card, 'Status partisipasi', ag.hasVoted ? 'Sudah memberikan suara'
+                            : ag.closed || ag.isClosed ? 'Voting selesai' : ag.canVote ? 'Kamu bisa memilih'
+                                : today < ag.recordingDate ? 'Menunggu tanggal pencatatan' : 'Tidak ada hak suara tercatat');
 
                         if (!ag.hasVoted && ag.canVote !== false && !ag.closed && !ag.isClosed && bridge.castShareholderVote) {
                             const btnGroup = document.createElement('div');
                             btnGroup.style.display = 'flex';
                             btnGroup.style.gap = '8px';
+                            btnGroup.style.flexWrap = 'wrap';
                             btnGroup.style.marginTop = '8px';
 
                             const voteError = document.createElement('p');
@@ -6786,7 +7667,7 @@
                                     try {
                                         const res = JSON.parse(bridge.castShareholderVote(JSON.stringify({ agendaId: ag.id, choice: opt.choice })));
                                         if (!res.success) throw new Error(res.message);
-                                        openCorporateActionModal(String(ag.id));
+                                        openCorporateActionModal(String(ag.id),returnTo, false, issuerId);
                                     } catch (err) { voteError.textContent = 'Gagal voting: ' + err.message; }
                                 };
                                 btnGroup.append(btn);
@@ -6798,7 +7679,6 @@
                 }
             } catch (e) { flowText(voteSection, 'Gagal memuat agenda', e.message); }
         }
-        panel.append(voteSection);
         if (typeof highlightAgendaId === 'string') {
             playUiAccent(voteSection.querySelector(`[data-agenda-id="${CSS.escape(highlightAgendaId)}"]`));
         } else {
@@ -8693,7 +9573,7 @@
             ? `Peringkat #${profile.netWorthRank}`
             : `#${profile.rank || 1} di Leaderboard`;
         headInfo.innerHTML = `
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:2px;">
+            <div class="npc-profile-tags" style="display:flex; align-items:center; margin-bottom:2px;">
                 <span class="m-tag pos" style="font-size:0.68rem; font-weight:700;">${profile.title || 'Taipan Pasar'}</span>
                 <span class="m-tag neutral" style="font-size:0.68rem;">${rankText}</span>
             </div>
@@ -8704,7 +9584,7 @@
         panel.append(headerCard);
 
         // 4 Tabs: Sub-menu Pill Segmen Langsung Terlihat (Comment 6)
-        const tabContainer = node('div', 'subtab-pills-bar');
+        const tabContainer = node('div', 'subtab-pills-bar npc-profile-tabs');
         tabContainer.style.cssText = 'display:flex; gap:6px; background:rgba(0,0,0,0.4); padding:4px; border-radius:12px; border:1px solid var(--border); margin-bottom:14px;';
         const tabs = ['Ringkasan', 'Saham', 'Bisnis', 'Riwayat'];
         let activeTab = 'Ringkasan';
@@ -8723,12 +9603,12 @@
                 const kpi = node('section', 'card');
                 metricCard(kpi, 'KEKAYAAN BERSIH', profile.netWorth || 'Belum tersedia', profile.weeklyReturn ? `${profile.weeklyReturn} minggu berjalan` : 'Basis modal awal');
 
-                const splitGrid = node('div', 'stats-grid');
+                const splitGrid = node('div', 'stats-grid npc-profile-stats');
                 splitGrid.style.cssText = 'display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:10px;';
-                const c1 = node('div', 'card'); c1.innerHTML = `<small style="color:var(--text-muted);">Saldo Kas Likuid</small><br><strong style="white-space:nowrap;">${profile.cash || 'Belum tersedia'}</strong>`;
-                const c2 = node('div', 'card'); c2.innerHTML = `<small style="color:var(--text-muted);">Valuasi Saham</small><br><strong style="white-space:nowrap;">${profile.stockValuation || 'Rp 0'}</strong>`;
+                const c1 = node('div', 'card'); c1.innerHTML = `<small style="color:var(--text-muted);">Saldo Kas Likuid</small><br><strong>${profile.cash || 'Belum tersedia'}</strong>`;
+                const c2 = node('div', 'card'); c2.innerHTML = `<small style="color:var(--text-muted);">Valuasi Saham</small><br><strong>${profile.stockValuation || 'Rp 0'}</strong>`;
                 const c3 = node('div', 'card'); c3.innerHTML = `<small style="color:var(--text-muted);">Gaya Trading</small><br><strong>${profile.style || 'SEIMBANG'}</strong>`;
-                const c4 = node('div', 'card'); c4.innerHTML = `<small style="color:var(--text-muted);">Peringkat Liga</small><br><strong style="white-space:nowrap;">#${profile.netWorthRank || profile.rank || 1} Kekayaan · #${profile.weeklyReturnRank || 1} Return</strong>`;
+                const c4 = node('div', 'card'); c4.innerHTML = `<small style="color:var(--text-muted);">Peringkat Liga</small><br><strong>#${profile.netWorthRank || profile.rank || 1} Kekayaan · #${profile.weeklyReturnRank || 1} Return</strong>`;
                 splitGrid.append(c1, c2, c3, c4);
                 contentArea.append(kpi, splitGrid);
             } else if (tabName === 'Saham') {
@@ -9275,20 +10155,21 @@
         }, 100);
     }
 
-    function openTransactionHistoryModal(selectedAccountId = null) {
+    function openTransactionHistoryModal(selectedAccountId = null, view = '') {
         if (deferViewRead(openTransactionHistoryModal, ...arguments)) return;
-        const panel = showFlow('Linimasa Portofolio');
+        const title = view === 'sales' ? 'Riwayat Penjualan Saham' : view === 'cash' ? 'Arus Kas' : 'Linimasa Portofolio';
+        const panel = showFlow(title);
         const accountId = selectedAccountId || currentAccount?.id || latestSnapshot?.personalAccount?.id;
         const accounts = latestSnapshot?.tradingAccounts || [];
-        const state = {kind:'Semua',query:'',period:'all',from:'',to:''};
+        const state = {kind:'Semua',query:'',period:'all',from:'',to:'',view};
         function render(scroll = 0, focusKey = null) {
-            const target = flowPanel === panel && panel.isConnected ? panel : showFlow('Linimasa Portofolio');
+            const target = flowPanel === panel && panel.isConnected ? panel : showFlow(title);
             if (accounts.length > 1 && !target.querySelector('.timeline-account')) {
                 const account = node('select','input-field timeline-account');
                 account.setAttribute('aria-label','Akun riwayat');
                 accounts.forEach(item => account.append(new Option(item.name,item.id)));
                 account.value = accountId;
-                account.onchange = () => openTransactionHistoryModal(account.value);
+                account.onchange = () => openTransactionHistoryModal(account.value,view);
                 target.append(account);
             }
             target.querySelector('.portfolio-timeline')?.remove();
@@ -9320,7 +10201,8 @@
         const filterable = state !== null;
         state ??= {kind:'Semua',query:'',period:'all'};
         const card = node('section','card portfolio-timeline');
-        card.append(node('h2','card-title','Aktivitas terbaru'));
+        if (state.view) card.classList.add('review-register', 'review-register-' + state.view);
+        else card.append(node('h2','card-title','Aktivitas terbaru'));
         let events;
         try {
             const orders = bridgeResult('getOrders', accountId, false).filter(order => order.success);
@@ -9356,6 +10238,7 @@
         const list = node('div','timeline-events');
         let dates;
         let dateError;
+        const dateFields = [];
         if (filterable) {
             const filters = node('div','timeline-filters');
             const search = node('input','input-field'); search.type = 'search';
@@ -9374,12 +10257,14 @@
             dateError.hidden = true;
             for (const [key,label] of [['from','Dari tanggal'],['to','Sampai tanggal']]) {
                 const field = node('label','',label);
-                const input = node('input','input-field'); input.type = 'date'; input.value = state[key] || today;
+                const input = node('input','input-field'); input.type = 'date'; input.value = state[key] ?? today;
                 input.max = today;
                 input.onchange = () => { state[key] = input.value; render(); };
+                dateFields.push(input);
                 field.append(input); dates.append(field);
             }
             filters.append(search,category,period);
+            if (state.view) category.hidden = true;
             card.append(filters,dates,dateError);
             search.oninput = () => { state.query = search.value; render(); };
             category.onchange = () => { state.kind = category.value; render(); };
@@ -9389,7 +10274,7 @@
         const dateLabel = new Intl.DateTimeFormat('id-ID',{dateStyle:'medium',timeZone:'Asia/Jakarta'});
         const timestampLabel = new Intl.DateTimeFormat('id-ID',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Jakarta'});
         function bounds() {
-            if (state.period === 'custom') return [state.from || today,state.to || today];
+            if (state.period === 'custom') return [state.from ?? today,state.to ?? today];
             if (state.period === 'all') return ['',today];
             if (state.period === 'mtd') return [today.slice(0,7) + '-01',today];
             if (state.period === 'ytd') return [today.slice(0,4) + '-01-01',today];
@@ -9406,13 +10291,26 @@
             if (dates) dates.hidden = state.period !== 'custom';
             list.replaceChildren();
             let lastDay = '';
+            const totals = new Map();
             const [from,to] = bounds();
-            const invalidDates = state.period === 'custom' && from > to;
+            const custom = state.period === 'custom';
+            const [fromFuture, toFuture] = dateFields.map(input => custom && input.validity.rangeOverflow);
+            const invalid = [custom && (!from || fromFuture), custom && (!to || toFuture)];
+            const reversed = custom && !invalid.some(Boolean) && dateFields[0].valueAsNumber > dateFields[1].valueAsNumber;
             if (dateError) {
-                dateError.hidden = !invalidDates;
-                dateError.textContent = invalidDates ? 'Tanggal Dari harus sama dengan atau sebelum tanggal Sampai.' : '';
-                dates.querySelectorAll('input').forEach(input => {
-                    if (invalidDates) {
+                const messages = [];
+                if (custom && (!from || !to)) messages.push(!from && !to ? 'Isi tanggal Dari dan Sampai.' : !from ? 'Isi tanggal Dari.' : 'Isi tanggal Sampai.');
+                if (fromFuture || toFuture) {
+                    const fields = fromFuture && toFuture ? 'Dari dan Sampai' : fromFuture ? 'Dari' : 'Sampai';
+                    messages.push('Pilih tanggal ' + fields + ' paling lambat ' + dateLabel.format(new Date(today + 'T00:00:00+07:00')) + ' (hari game).');
+                }
+                if (reversed) messages.push('Tanggal Dari harus sama dengan atau sebelum tanggal Sampai.');
+                const message = messages.length ? messages.join(' ') + (state.view === 'cash' ? ' Daftar mutasi dan rekap belum ditampilkan.' : ' Daftar aktivitas belum ditampilkan.') : '';
+                if (dateError.textContent !== message) dateError.textContent = message;
+                dateError.hidden = !message;
+                dateFields.forEach((input,index) => {
+                    input.required = custom;
+                    if (invalid[index] || reversed) {
                         input.setAttribute('aria-invalid','true');
                         input.setAttribute('aria-describedby',dateError.id);
                     } else {
@@ -9421,13 +10319,23 @@
                     }
                 });
             }
-            if (invalidDates) return;
+            if (invalid.some(Boolean) || reversed) return;
             const query = state.query.trim().toLocaleLowerCase('id-ID');
             for (const event of events) {
                 const day = event.timestamp != null ? gameDateKey(event.timestamp) : '';
                 if (day < from || day > to || (!day && state.period !== 'all')) continue;
                 if (state.kind !== 'Semua' && state.kind !== event.kind) continue;
+                if (state.view === 'sales' && (event.kind !== 'Transaksi' || event.order.side !== 'SELL')) continue;
+                if (state.view === 'cash' && event.kind !== 'Mutasi Dana') continue;
                 if (!(event.code + ' ' + event.label + ' ' + (event.entry?.description || '')).toLocaleLowerCase('id-ID').includes(query)) continue;
+                if (state.view === 'cash') {
+                    const {currency, amountMinorUnits, credit} = event.entry;
+                    const bucket = totals.get(currency) || [0n,0n];
+                    const direction = credit ? 0 : 1;
+                    if (typeof amountMinorUnits !== 'string' || !/^\d+$/.test(amountMinorUnits)) bucket[direction] = null;
+                    else if (bucket[direction] !== null) bucket[direction] += BigInt(amountMinorUnits);
+                    totals.set(currency,bucket);
+                }
                 if (day !== lastDay || !list.childElementCount) {
                     list.append(node('h3','timeline-date',day ? dateLabel.format(new Date(event.timestamp)) : 'Tanggal tidak tersedia'));
                     lastDay = day;
@@ -9458,6 +10366,28 @@
                     flowText(details,'Referensi mutasi',event.entry.requestId);
                 };
                 list.append(row);
+            }
+            if (totals.size) {
+                const summary = node('section','review-cash-summary');
+                summary.append(node('h2','card-title','Rekap arus kas'));
+                for (const [currency,[incoming,outgoing]] of totals) {
+                    const show = amount => {
+                        if (currency === 'IDR') return 'Rp ' + amount.toLocaleString('id-ID');
+                        return '$' + (amount / 100n).toLocaleString('en-US') + '.' + String(amount % 100n).padStart(2,'0');
+                    };
+                    const group = node('section','review-currency');
+                    group.append(node('h3','',currency));
+                    const metrics = node('dl','review-metrics');
+                    for (const [label,amount,style] of [['Pemasukan',incoming,'positive'],['Pengeluaran',outgoing,'negative']]) {
+                        const metric = node('div');
+                        metric.append(node('dt','',label + ' ' + currency),
+                            node('dd',amount === null ? 'muted' : style,amount === null ? 'Data tidak lengkap' : show(amount)));
+                        metrics.append(metric);
+                    }
+                    group.append(metrics);
+                    summary.append(group);
+                }
+                list.prepend(summary);
             }
             if (!list.childElementCount) emptyState(list,'Tidak ada aktivitas',filterable ? 'Coba ubah jenis, periode, atau pencarian.' : 'Aktivitas akun akan tampil di sini.');
         }
@@ -9497,9 +10427,26 @@
             positions.hidden = activePortfolioPanel !== 'Posisi';
             inline.hidden = !activePortfolioPanel;
             if (activePortfolioPanel === 'Kinerja') {
-                flowText(inline,'Nilai aset akun',portfolio?.netWorth);
-                flowText(inline,'Laba/rugi berjalan',portfolio?.totalUnrealizedPnL);
-                if (portfolio?.totalRealizedPnL != null) flowText(inline,'Akumulasi laba/rugi terealisasi sebelum biaya',portfolio.totalRealizedPnL);
+                const metrics = node('div','performance-overview');
+                flowText(metrics,'Nilai aset akun',portfolio?.netWorth);
+                inline.append(metrics);
+                for (const metric of [
+                    {title:'Laba/rugi berjalan', value:portfolio?.totalUnrealizedPnL,
+                        help:'Selisih nilai pasar dan modal posisi yang masih kamu pegang.',
+                        link:'Lihat posisi saat ini', run:() => buttons.get('Posisi').click()},
+                    {title:'Laba/rugi terealisasi', value:portfolio?.totalRealizedPnL,
+                        help:'Akumulasi hasil penjualan yang sudah terjadi, sebelum biaya. Rincian transaksi menunjukkan biaya dan hasil bersih jika datanya lengkap.',
+                        link:'Buka riwayat penjualan', run:() => openTransactionHistoryModal(accountId,'sales')}
+                ]) {
+                    if (metric.value == null) continue;
+                    const item = node('details','performance-metric');
+                    const header = node('summary','performance-metric-title');
+                    header.append(node('span','',metric.title),node('strong','',metric.value));
+                    item.append(header,node('p','caption',metric.help));
+                    flowButton(item,metric.link,metric.run);
+                    inline.append(item);
+                }
+                flowButton(inline,'Lihat pemasukan dan pengeluaran',() => openTransactionHistoryModal(accountId,'cash'));
             }
             if (activePortfolioPanel === 'Order Aktif') {
                 try {
@@ -10610,7 +11557,9 @@
                 if (currentAccount && currentAccount.id === a.id) opt.selected = true;
                 accSelect.appendChild(opt);
             });
+            const accountName = node('strong', 'order-selected-account', accSelect.selectedOptions[0]?.textContent);
             accSelect.onchange = () => {
+                accountName.textContent = accSelect.selectedOptions[0]?.textContent || '';
                 const chosen = latestSnapshot.tradingAccounts.find(x => x.id === accSelect.value);
                 if (chosen) {
                     currentAccount = { id: chosen.id, name: chosen.name, type: chosen.type };
@@ -10618,7 +11567,7 @@
                     updateOrderEstimate();
                 }
             };
-            accContext.appendChild(accSelect);
+            accContext.append(accountName, accSelect);
         } else {
             accContext.textContent = currentAccount ? `Akun: ${currentAccount.name}` : 'Akun belum tersedia';
         }
@@ -10891,13 +11840,24 @@
     });
 
     let searchDebounceTimer = null;
+    let searchFilterFrame;
     document.getElementById('search-stock-input').addEventListener('input', () => {
         clearTimeout(searchDebounceTimer);
+        cancelAnimationFrame(searchFilterFrame);
+        setMarketListStatus(null);
         searchDebounceTimer = setTimeout(loadStocks, 250);
     });
-    document.getElementById('filter-exchange-select').addEventListener('change', loadStocks);
-    document.getElementById('filter-sector-select').addEventListener('change', loadStocks);
-    document.getElementById('filter-list-select').addEventListener('change', loadStocks);
+    function updateMarketFilters() {
+        clearTimeout(searchDebounceTimer);
+        cancelAnimationFrame(searchFilterFrame);
+        setMarketListStatus(null);
+        searchFilterFrame = requestAnimationFrame(() => {
+            searchFilterFrame = requestAnimationFrame(loadStocks);
+        });
+    }
+    document.getElementById('filter-exchange-select').addEventListener('change', updateMarketFilters);
+    document.getElementById('filter-sector-select').addEventListener('change', updateMarketFilters);
+    document.getElementById('filter-list-select').addEventListener('change', updateMarketFilters);
 
     // Filter Chips 1-Sentuhan Pasar
     ['all', 'idx', 'us', 'watch'].forEach(k => {
@@ -10914,7 +11874,7 @@
                 else if (k === 'idx') { if (exSelect) exSelect.value = 'IDX'; if (listSelect) listSelect.value = 'all'; }
                 else if (k === 'us') { if (exSelect) exSelect.value = 'US'; if (listSelect) listSelect.value = 'all'; }
                 else if (k === 'watch') { if (exSelect) exSelect.value = ''; if (listSelect) listSelect.value = 'watchlist'; }
-                loadStocks();
+                updateMarketFilters();
             };
         }
     });

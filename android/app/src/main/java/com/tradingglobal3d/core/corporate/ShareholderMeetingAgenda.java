@@ -46,6 +46,7 @@ public final class ShareholderMeetingAgenda {
 
     public String getId() { return id; }
     public String getTicker() { return ticker; }
+    public String getInstrumentId() { return ticker.contains(":") ? ticker : "IDX:" + ticker; }
     public String getTitle() { return title; }
     public String getResolutionText() { return resolutionText; }
     public LocalDate getRecordingDate() { return recordingDate; }
@@ -55,17 +56,12 @@ public final class ShareholderMeetingAgenda {
     public String getConsequence() { return !closed ? "Menunggu tenggat" : "APPROVED".equals(getResult()) ? "Resolusi disetujui; aksi terkait mengikuti jadwal eksekusi" : "Resolusi ditolak; aksi yang mensyaratkan persetujuan dibatalkan"; }
     public boolean isRecorded() { return recorded; }
     public long getEntitledShares(String accountId) { return entitlementShares.getOrDefault(accountId, 0L); }
+    public boolean canVote(String accountId, LocalDate date) {
+        return recorded && !closed && !hasVoted(accountId) && getEntitledShares(accountId) > 0
+                && !date.isAfter(getDeadline());
+    }
     private Position findPosition(Account account) {
-        if (account == null) return null;
-        Position p = account.getPosition(ticker);
-        if (p != null) return p;
-        if (ticker.contains(":")) {
-            p = account.getPosition(ticker.substring(ticker.indexOf(':') + 1));
-            if (p != null) return p;
-        }
-        p = account.getPosition("IDX:" + ticker);
-        if (p != null) return p;
-        return account.getPosition("US:" + ticker);
+        return account == null ? null : account.getPosition(getInstrumentId());
     }
 
     public void captureEntitlements(Collection<Account> accounts) {

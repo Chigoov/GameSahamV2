@@ -21,6 +21,7 @@ import org.junit.Test;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 import static org.junit.Assert.*;
 
@@ -72,6 +73,76 @@ public class AuditRemediationRegressionTest {
         assertFalse(game.load());
         assertFalse(game.hasPendingBackupRecoveryOffer());
         assertEquals(SaveManager.LoadSource.CORRUPTED_ALL, manager.load().getSource());
+    }
+
+    @Test public void recoveryWriteFailureKeepsOfferAndRetriesDepositsFromDisk() throws Exception {
+        SaveManager manager = SaveManager.forDirectory(Files.createTempDirectory("qa-backup-retry-").toFile());
+        TradingFacade source = game(manager);
+        source.openTimeDeposit("DEP-TENOR-10", new BigDecimal("10000000"));
+        source.save();
+        byte[] backup = Files.readAllBytes(manager.getBackupFile().toPath());
+        byte[] damaged = "{\"incomplete\":".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(manager.getSaveFile().toPath(), damaged);
+        TradingFacade restored = new TradingFacade(manager);
+        restored.setRealTimeClock(java.time.Clock.fixed(java.time.Instant.parse("2026-11-08T00:00:00Z"), java.time.ZoneOffset.UTC));
+        assertFalse(restored.startOrResume());
+        assertTrue(restored.hasPendingBackupRecoveryOffer());
+        Files.createDirectory(manager.getTempFile().toPath());
+        assertThrows(IllegalStateException.class, restored::confirmBackupRecovery);
+        assertTrue(restored.hasPendingBackupRecoveryOffer());
+        assertTrue(restored.areFinancialWritesBlocked());
+        assertArrayEquals(damaged, Files.readAllBytes(manager.getSaveFile().toPath()));
+        assertArrayEquals(backup, Files.readAllBytes(manager.getBackupFile().toPath()));
+        Files.delete(manager.getTempFile().toPath());
+        restored.confirmBackupRecovery();
+        assertFalse(restored.hasPendingBackupRecoveryOffer());
+        assertFalse(restored.areFinancialWritesBlocked());
+        for (LedgerEntryType type : List.of(LedgerEntryType.TIME_DEPOSIT_MATURITY, LedgerEntryType.TIME_DEPOSIT_INTEREST)) {
+            assertEquals(1, restored.getLedger().getEntriesForAccount(restored.getPersonalAccount().getId())
+                    .stream().filter(entry -> entry.getType() == type).count());
+        }
+        var settlement = restored.getLedger().getEntriesForAccount(restored.getPersonalAccount().getId());
+        long time = restored.getGameTimestamp();
+        assertTrue(restored.startOrResume());
+        assertEquals(time, restored.getGameTimestamp());
+        assertEquals(settlement.stream().map(entry -> entry.getId()).toList(),
+                restored.getLedger().getEntriesForAccount(restored.getPersonalAccount().getId()).stream().map(entry -> entry.getId()).toList());
+    }
+
+    @Test public void offlineRetryAfterACommittedCheckpointDoesNotRepeatDepositSettlement() throws Exception {
+        SaveManager manager = SaveManager.forDirectory(Files.createTempDirectory("qa-checkpoint-retry-").toFile());
+        TradingFacade source = game(manager);
+        source.openTimeDeposit("DEP-TENOR-10", new BigDecimal("10000000"));
+        source.save();
+        long origin = source.getLastRealTimeAnchor();
+        long target = origin + 16L * 86_400_000;
+        long targetGame = source.getGameTimestamp() + (target - origin) * 48;
+        var fixed = java.time.Clock.fixed(java.time.Instant.ofEpochMilli(target), java.time.ZoneOffset.UTC);
+        TradingFacade interrupted = new TradingFacade(manager);
+        interrupted.setRealTimeClock(fixed);
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        manager.setWriteAuthority(() -> writes.incrementAndGet() == 1);
+        assertThrows(IllegalStateException.class, interrupted::startOrResume);
+        var disk = manager.load();
+        assertEquals(SaveManager.LoadSource.PRIMARY, disk.getSource());
+        long checkpoint = disk.getState().getLastRealTimeAnchor();
+        assertTrue(origin < checkpoint && checkpoint < target);
+        assertTrue(manager.getBackupFile().isFile());
+        manager.setWriteAuthority(() -> true);
+        TradingFacade retry = new TradingFacade(manager);
+        retry.setRealTimeClock(fixed);
+        assertTrue(retry.startOrResume());
+        assertEquals(target, retry.getLastRealTimeAnchor());
+        assertEquals(targetGame, retry.getGameTimestamp());
+        var entries = retry.getLedger().getEntriesForAccount(retry.getPersonalAccount().getId());
+        for (LedgerEntryType type : List.of(LedgerEntryType.TIME_DEPOSIT_MATURITY, LedgerEntryType.TIME_DEPOSIT_INTEREST)) {
+            var prior = disk.getState().getLedgerEntries().stream().filter(entry -> entry.getType() == type).toList();
+            var current = entries.stream().filter(entry -> entry.getType() == type).toList();
+            assertEquals(1, prior.size());
+            assertEquals(1, current.size());
+            assertEquals(prior.getFirst().getId(), current.getFirst().getId());
+        }
+        assertTrue(retry.reconcileAll());
     }
 
     @Test public void failedWritePreservesMemoryBlocksNewCommandsAndRetryUnlocks() throws Exception {

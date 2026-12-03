@@ -116,7 +116,7 @@ public final class SaveState {
     public void setOfflineCatchupReport(JSONObject report) { this.offlineCatchupReport = report; }
 
     SaveState compactValidatedNpcLedger() throws JSONException {
-        if (schemaVersion != SCHEMA_VERSION || gameMode != GameMode.INTERNAL_MARKET) return this;
+        if (gameMode != GameMode.INTERNAL_MARKET) return this;
         Set<String> npcAccounts = new HashSet<>();
         for (Account account : accounts) {
             String id = account.getId();
@@ -124,8 +124,11 @@ public final class SaveState {
                     || id.equals("ACC-NPC-MM-01") || id.equals("ACC-NPC-RETAIL-01"))) npcAccounts.add(id);
         }
         EconomyLedger compacted = new EconomyLedger();
-        compacted.restoreAndCompactValidatedEntries(ledgerEntries, npcAccounts);
-        if (!compacted.hasCompactedNpcTrades()) return this;
+        compacted.restoreEntries(ledgerEntries);
+        if (runtimeState.has("npcLedgerSummary"))
+            compacted.restoreNpcSummary(runtimeState.getJSONObject("npcLedgerSummary"), npcAccounts);
+        compacted.compactNpcTrades(npcAccounts);
+        if (compacted.getRetainedEntryCount() == ledgerEntries.size()) return this;
         List<LedgerEntry> retained = compacted.getEntries();
         JSONObject career = runtimeState.optJSONObject("career");
         if (career != null) {
@@ -310,22 +313,28 @@ public final class SaveState {
         return fromRoot(root, entries);
     }
 
-    static SaveState fromReader(Reader input) throws IOException, JSONException {
+    static SaveState fromReader(Reader input, List<LedgerEntry> currentLedger) throws IOException, JSONException {
         JsonReader reader = new JsonReader(input);
         JSONObject root = new JSONObject();
         List<LedgerEntry> entries = new ArrayList<>();
         Map<String, String> ledgerText = new HashMap<>();
+        String[] keys = new String[1024];
+        String[] values = new String[8192];
         reader.beginObject();
         while (reader.hasNext()) {
             String key = reader.nextName();
             if (root.has(key)) throw new JSONException("Field save duplikat");
             if ("ledger".equals(key)) {
                 reader.beginArray();
-                while (reader.hasNext()) entries.add(readLedgerEntry((JSONObject) readJsonValue(reader), ledgerText));
+                while (reader.hasNext()) {
+                    LedgerEntry parsed = readLedgerEntry((JSONObject) readJsonValue(reader, keys, values), ledgerText);
+                    LedgerEntry current = entries.size() < currentLedger.size() ? currentLedger.get(entries.size()) : null;
+                    entries.add(sameLedgerRow(current, parsed) ? current : parsed);
+                }
                 reader.endArray();
                 root.put(key, true);
             } else {
-                root.put(key, readJsonValue(reader));
+                root.put(key, readJsonValue(reader, keys, values));
             }
         }
         reader.endObject();
@@ -334,25 +343,40 @@ public final class SaveState {
         return fromRoot(root, entries);
     }
 
-    private static Object readJsonValue(JsonReader reader) throws IOException, JSONException {
+    private static boolean sameLedgerRow(LedgerEntry current, LedgerEntry parsed) {
+        // ponytail: reuse identical rows in order, avoiding a second index and retaining validation for every byte.
+        return current != null && current.getId().equals(parsed.getId())
+                && current.getTimestamp() == parsed.getTimestamp()
+                && current.isCredit() == parsed.isCredit()
+                && current.getType() == parsed.getType()
+                && current.getAccountId().equals(parsed.getAccountId())
+                && current.getRequestId().equals(parsed.getRequestId())
+                && current.getAmount().equals(parsed.getAmount())
+                && current.getBalanceAfter().equals(parsed.getBalanceAfter())
+                && current.getDescription().equals(parsed.getDescription());
+    }
+
+    private static Object readJsonValue(JsonReader reader, String[] keys, String[] values) throws IOException, JSONException {
         switch (reader.peek()) {
             case BEGIN_OBJECT:
                 JSONObject object = new JSONObject();
                 reader.beginObject();
                 while (reader.hasNext()) {
-                    String key = reader.nextName();
+                    String key = sharedSaveText(reader.nextName(), keys);
                     if (object.has(key)) throw new JSONException("Field save duplikat");
-                    object.put(key, readJsonValue(reader));
+                    object.put(key, readJsonValue(reader, keys, values));
                 }
                 reader.endObject();
                 return object;
             case BEGIN_ARRAY:
                 JSONArray array = new JSONArray();
                 reader.beginArray();
-                while (reader.hasNext()) array.put(readJsonValue(reader));
+                while (reader.hasNext()) array.put(readJsonValue(reader, keys, values));
                 reader.endArray();
                 return array;
-            case STRING: return reader.nextString();
+            case STRING:
+                String value = reader.nextString();
+                return value.length() <= 512 ? sharedSaveText(value, values) : value;
             case NUMBER: return new JSONTokener(reader.nextString()).nextValue();
             case BOOLEAN: return reader.nextBoolean();
             case NULL:
@@ -360,6 +384,16 @@ public final class SaveState {
                 return JSONObject.NULL;
             default: throw new JSONException("Nilai save tidak valid");
         }
+    }
+
+    private static String sharedSaveText(String value, String[] cache) {
+        // ponytail: direct-mapped and bounded; collisions only forgo sharing, never change a value.
+        int hash = value.hashCode();
+        int slot = (hash ^ (hash >>> 16)) & (cache.length - 1);
+        String prior = cache[slot];
+        if (value.equals(prior)) return prior;
+        cache[slot] = value;
+        return value;
     }
 
     private static SaveState fromRoot(JSONObject root, List<LedgerEntry> entries) throws JSONException {
@@ -466,17 +500,17 @@ public final class SaveState {
     private static LedgerEntry readLedgerEntry(JSONObject row, Map<String, String> ledgerText) throws JSONException {
         Currency currency = Currency.valueOf(row.getString("currency"));
         return new LedgerEntry(row.getString("id"), row.getLong("timestamp"), row.getString("requestId"),
-                sharedLedgerText(row.getString("accountId"), ledgerText), LedgerEntryType.valueOf(row.getString("type")),
+                sharedSaveText(row.getString("accountId"), ledgerText), LedgerEntryType.valueOf(row.getString("type")),
                 new Money(new BigDecimal(row.getString("amount")), currency), row.getBoolean("isCredit"),
                 new Money(new BigDecimal(row.getString("balanceAfter")), currency),
-                sharedLedgerText(row.getString("description"), ledgerText));
+                sharedSaveText(row.getString("description"), ledgerText));
     }
 
-    private static String sharedLedgerText(String value, Map<String, String> ledgerText) {
-        String existing = ledgerText.get(value);
+    private static String sharedSaveText(String value, Map<String, String> sharedText) {
+        String existing = sharedText.get(value);
         if (existing != null) return existing;
-        // ponytail: bound parse-local sharing to 4096 repeated labels, so unique descriptions cannot grow a second index.
-        if (ledgerText.size() < 4096) ledgerText.put(value, value);
+        // ponytail: bound parse-local sharing to 4096 entries; unique save values cannot grow a second index.
+        if (sharedText.size() < 4096) sharedText.put(value, value);
         return value;
     }
 }

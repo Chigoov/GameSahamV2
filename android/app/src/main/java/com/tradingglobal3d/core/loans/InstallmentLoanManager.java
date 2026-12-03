@@ -264,11 +264,23 @@ public final class InstallmentLoanManager {
     }
 
     public synchronized void processDailyAccrual(long gameTimestamp) {
-        for (LoanContract loan : loans.values()) loan.processDailyAccrual(gameTimestamp);
+        processDailyAccrual(gameTimestamp, accountId -> false);
+    }
+
+    public synchronized void processDailyAccrual(long gameTimestamp, java.util.function.Predicate<String> pausedAccount) {
+        for (LoanContract loan : loans.values()) {
+            if (!pausedAccount.test(loan.getAccountId())) loan.processDailyAccrual(gameTimestamp);
+        }
     }
 
     public synchronized void processRealTimeAccrual(long realTimestamp) {
-        for (LoanContract loan : loans.values()) loan.processRealTimeAccrual(realTimestamp);
+        processRealTimeAccrual(realTimestamp, accountId -> false);
+    }
+
+    public synchronized void processRealTimeAccrual(long realTimestamp, java.util.function.Predicate<String> pausedAccount) {
+        for (LoanContract loan : loans.values()) {
+            if (!pausedAccount.test(loan.getAccountId())) loan.processRealTimeAccrual(realTimestamp);
+        }
     }
 
     public synchronized JSONArray exportState() throws JSONException {

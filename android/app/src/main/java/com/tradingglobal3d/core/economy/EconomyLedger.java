@@ -120,13 +120,37 @@ public final class EconomyLedger {
             for (int i = Math.max(0, rows.size() - 10); i < rows.size(); i++) recent.add(rows.get(i));
         }
         Set<LedgerEntry> removed = new HashSet<>();
+        // Old matching writes buyer, buyer fee, seller, seller fee in that order.
+        // Previous compaction can already have removed either fee.
+        for (int i = 0; i + 1 < entries.size(); i++) {
+            LedgerEntry buy = entries.get(i);
+            if (buy.getType() != LedgerEntryType.TRADE_BUY || !npcAccounts.contains(buy.getAccountId())
+                    || !isLargeNpcTrade(buy) || recent.contains(buy)) continue;
+            boolean auction = buy.getRequestId().startsWith("AUCTION-BUY-");
+            String buySide = auction ? "Lelang Beli " : "Beli ";
+            String sellSide = auction ? "Lelang Jual " : "Jual ";
+            if ((!auction && !buy.getRequestId().startsWith("BUY-FILL-")) || !buy.getDescription().startsWith(buySide)) continue;
+            int sellIndex = i + 1;
+            if (entries.get(sellIndex).getRequestId().startsWith(auction ? "AUCTION-BUYFEE-" : "BUY-FEE-")) sellIndex++;
+            if (sellIndex >= entries.size()) continue;
+            LedgerEntry sell = entries.get(sellIndex);
+            long sequence = matchingSequence(buy.getId());
+            if (sequence <= 0 || matchingSequence(sell.getId()) - sequence != 2
+                    || sell.getType() != LedgerEntryType.TRADE_SELL
+                    || !sell.getRequestId().startsWith(auction ? "AUCTION-SELL-" : "SELL-FILL-")
+                    || !npcAccounts.contains(sell.getAccountId()) || sell.getAccountId().equals(buy.getAccountId())
+                    || recent.contains(sell) || buy.isCredit() || !sell.isCredit()
+                    || buy.getTimestamp() != sell.getTimestamp() || !buy.getAmount().equals(sell.getAmount())
+                    || !sell.getDescription().equals(sellSide + buy.getDescription().substring(buySide.length()))) continue;
+            compactEntry(buy);
+            compactEntry(sell);
+            removed.add(buy);
+            removed.add(sell);
+            i = sellIndex;
+        }
         compactableEntries.removeIf(entry -> {
             if (!npcAccounts.contains(entry.getAccountId()) || recent.contains(entry)) return false;
-            BigDecimal amount = entry.getAmount().getAmount();
-            compactedCash.computeIfAbsent(entry.getAccountId(), id -> new EnumMap<>(Currency.class))
-                    .merge(entry.getCurrency(), entry.isCredit() ? amount : amount.negate(), BigDecimal::add);
-            processedRequests.remove(entry.getRequestId(), entry);
-            compactedCount++;
+            compactEntry(entry);
             removed.add(entry);
             return true;
         });
@@ -136,6 +160,22 @@ public final class EconomyLedger {
             List<LedgerEntry> rows = entriesByAccount.get(account);
             if (rows != null) rows.removeIf(removed::contains);
         }
+    }
+
+    private void compactEntry(LedgerEntry entry) {
+        BigDecimal amount = entry.getAmount().getAmount();
+        compactedCash.computeIfAbsent(entry.getAccountId(), id -> new EnumMap<>(Currency.class))
+                .merge(entry.getCurrency(), entry.isCredit() ? amount : amount.negate(), BigDecimal::add);
+        processedRequests.remove(entry.getRequestId(), entry);
+        compactedCount++;
+    }
+
+    private static long matchingSequence(String id) {
+        if (!id.startsWith("LEDGER-")) return -1;
+        int boundary = id.indexOf('-', 7);
+        if (boundary < 0) return -1;
+        try { return Long.parseLong(id.substring(7, boundary)); }
+        catch (NumberFormatException invalid) { return -1; }
     }
 
     private static boolean isInternalMatchingEntry(LedgerEntry entry) {

@@ -31,6 +31,8 @@ public final class ResearchService {
     private final List<MarketEvent> marketEvents = new ArrayList<>();
     private final List<ResearchBooster> boosters = new ArrayList<>();
     private final List<NewsPriceTarget> newsTargets = new ArrayList<>();
+    private final Set<String> newsTargetIds = new HashSet<>();
+    private final List<NewsPriceTarget> candidatesForRealEffect = new ArrayList<>();
     private final Map<String, JSONObject> legacyTargetEffects = new HashMap<>();
     private final Set<String> scheduledDates = new HashSet<>();
 
@@ -98,6 +100,8 @@ public final class ResearchService {
         marketEvents.clear();
         boosters.clear();
         newsTargets.clear();
+        newsTargetIds.clear();
+        candidatesForRealEffect.clear();
         legacyTargetEffects.clear();
         scheduledDates.clear();
         proceduralNewsDates.clear();
@@ -283,6 +287,8 @@ public final class ResearchService {
             }
         }
         newsTargets.clear();
+        newsTargetIds.clear();
+        candidatesForRealEffect.clear();
         JSONArray targetArr = state.optJSONArray("newsTargets");
         if (targetArr != null) {
             for (int i = 0; i < targetArr.length(); i++) {
@@ -290,6 +296,8 @@ public final class ResearchService {
                 if (restored.getStatus() == NewsPriceTarget.TargetStatus.WAITING_PREVIOUS_TARGET)
                     restored.setStatus(NewsPriceTarget.TargetStatus.ACTIVE);
                 newsTargets.add(restored);
+                newsTargetIds.add(restored.getId());
+                candidatesForRealEffect.add(restored);
             }
         }
         scheduledDates.clear();
@@ -588,9 +596,10 @@ public final class ResearchService {
 
     public synchronized void registerNewsTarget(NewsPriceTarget target) {
         Objects.requireNonNull(target);
-        for (NewsPriceTarget existing : newsTargets) if (existing.getId().equals(target.getId())) return;
+        if (!newsTargetIds.add(target.getId())) return;
         target.setStatus(NewsPriceTarget.TargetStatus.ACTIVE);
         newsTargets.add(target);
+        candidatesForRealEffect.add(target);
         pinActiveTargetReferences();
     }
 
@@ -615,7 +624,12 @@ public final class ResearchService {
 
     private List<NewsPriceTarget> pinActiveTargetReferences() {
         List<NewsPriceTarget> active = new ArrayList<>();
-        for (NewsPriceTarget target : newsTargets) if (targetEffectActive(target)) active.add(target);
+        // ponytail: the real-time anchor never decreases between restores. Keep expired targets in history only.
+        candidatesForRealEffect.removeIf(target -> {
+            NewsArticle article = newsById.get(target.getNewsId());
+            return article != null && article.hasEndedAt(observedRealAt);
+        });
+        for (NewsPriceTarget target : candidatesForRealEffect) if (targetEffectActive(target)) active.add(target);
         List<NewsPriceTarget> ordered = new ArrayList<>(active);
         ordered.sort(Comparator.comparingLong(this::targetPublicationTime).thenComparing(NewsPriceTarget::getId));
         Map<String, Money> references = new HashMap<>();

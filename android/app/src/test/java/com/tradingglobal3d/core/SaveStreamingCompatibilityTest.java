@@ -18,6 +18,23 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class SaveStreamingCompatibilityTest {
+    @Test public void streamedTextSharingPreservesCollisionsAndLongValues() throws Exception {
+        var account = new Account("PLAYER", "Pemain", AccountType.PERSONAL, null);
+        var state = SaveState.capture(GameMode.INTERNAL_MARKET,
+                new GameClock(LocalDate.of(2026, 11, 29), LocalTime.of(9, 30)),
+                List.of(account), new EconomyLedger());
+        String repeated = "Keterangan lama tetap dapat dibaca setelah muat ulang.";
+        var rows = new org.json.JSONArray()
+                .put(new JSONObject().put("Aa", "Aa").put("BB", "BB").put("description", repeated))
+                .put(new JSONObject().put("Aa", "BB").put("BB", "Aa").put("description", repeated));
+        state.setRuntimeState(new JSONObject().put("qaRows", rows));
+        SaveManager manager = SaveManager.forDirectory(Files.createTempDirectory("qa-string-cache-").toFile());
+        manager.save(state);
+        var loaded = manager.load();
+        assertTrue(loaded.getMessage(), loaded.isSuccess());
+        assertEquals(state.toJsonString(), loaded.getState().toJsonString());
+    }
+
     @Test public void streamedLedgerRetainsCanonicalBytesEscapingAndFullTimestamp() throws Exception {
         var ledger = new EconomyLedger();
         var player = new Account("player", "QA", AccountType.PERSONAL, null);
@@ -46,6 +63,22 @@ public class SaveStreamingCompatibilityTest {
         var manager = SaveManager.forDirectory(Files.createTempDirectory("qr-number-roundtrip-").toFile());
         manager.save(state);
         assertEquals(first, manager.load().getState().toJsonString());
+    }
+
+    @Test public void diskRowsAreReusedOnlyWhenAllPersistedFieldsMatch() throws Exception {
+        var ledger = new EconomyLedger();
+        var account = new Account("player", "QA", AccountType.PERSONAL, null);
+        var original = ledger.recordMutation("deposit", account, LedgerEntryType.DEPOSIT, Money.of(10, Currency.IDR), true, 1, "Setoran");
+        var state = SaveState.capture(GameMode.INTERNAL_MARKET,
+                new GameClock(LocalDate.of(2026, 10, 19), LocalTime.NOON), List.of(account), ledger);
+        var manager = SaveManager.forDirectory(Files.createTempDirectory("qa-ledger-reuse-").toFile());
+        manager.save(state);
+        assertSame(original, manager.load(ledger.getEntries()).getState().getLedgerEntries().get(0));
+        var file = manager.getSaveFile().toPath();
+        Files.writeString(file, Files.readString(file).replace("\"description\":\"Setoran\"", "\"description\":\"Koreksi\""));
+        var loaded = manager.load(ledger.getEntries()).getState().getLedgerEntries().get(0);
+        assertNotSame(original, loaded);
+        assertEquals("Koreksi", loaded.getDescription());
     }
 
     @Test public void objectKeyOrderDoesNotChangeSaveBytes() throws Exception {

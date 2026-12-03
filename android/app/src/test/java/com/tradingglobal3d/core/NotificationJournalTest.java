@@ -3,6 +3,10 @@ package com.tradingglobal3d.core;
 import com.tradingglobal3d.core.notifications.NotificationJournal;
 import com.tradingglobal3d.core.facade.TradingFacade;
 import com.tradingglobal3d.core.market.InstrumentCatalog;
+import com.tradingglobal3d.core.corporate.ShareholderMeetingAgenda;
+import com.tradingglobal3d.core.model.Account;
+import com.tradingglobal3d.core.model.AccountType;
+import com.tradingglobal3d.core.model.Position;
 import com.tradingglobal3d.core.model.GameMode;
 import com.tradingglobal3d.core.model.Money;
 import com.tradingglobal3d.core.model.Currency;
@@ -50,6 +54,65 @@ public class NotificationJournalTest {
         journal.observe("run", snapshot, false, preferences, 2000);
         assertEquals(0, journal.batch(2000, false).length());
         assertEquals(1, journal.history().length());
+    }
+
+    @Test public void issuerWatchPersistsOptInAndRecordsOnlyNewChangesAcrossReload() throws Exception {
+        TradingFacade game = game();
+        String id = "IDX:BBCA";
+        assertFalse(game.getIssuerWatch(id).getBoolean("enabled"));
+        assertTrue(game.setIssuerWatch(id, true).getBoolean("enabled"));
+        assertEquals(0, game.getIssuerWatch(id).getJSONArray("events").length());
+
+        var instrument = game.getCatalog().getById(id);
+        long disclosure = (instrument.getSharesOutstanding() - 1) / 100 + 1;
+        Account holder = new Account("QA-MAJOR", "Investor QA", AccountType.FIRM, null);
+        BigDecimal price = instrument.getCurrentPrice().getAmount();
+        holder.addPosition(new Position("BBCA", "IDX", Currency.IDR, disclosure, price, price));
+        game.registerAccount(holder);
+        var today = game.getClock().getCurrentDate();
+        var agenda = new ShareholderMeetingAgenda("QA-WATCH-AGENDA", "IDX:BBCA", "Agenda QA", "Resolusi QA", today);
+        game.getCorporateService().registerAgenda(agenda);
+        game.save();
+
+        JSONArray first = game.getIssuerWatch(id).getJSONArray("events");
+        assertEquals(2, first.length());
+        assertEquals(id, first.getJSONObject(0).getString("instrumentId"));
+        assertEquals("watch:IDX:BBCA:agenda:QA-WATCH-AGENDA", first.getJSONObject(0).getString("id"));
+        assertEquals("watch:IDX:BBCA:holders", first.getJSONObject(1).getString("id"));
+        assertTrue(game.load());
+        assertTrue(game.getIssuerWatch(id).getBoolean("enabled"));
+        game.save();
+        assertEquals(2, game.getIssuerWatch(id).getJSONArray("events").length());
+        assertFalse(game.setIssuerWatch(id, false).getBoolean("enabled"));
+        game.getCorporateService().registerAgenda(new ShareholderMeetingAgenda("QA-WATCH-OFF", id, "Agenda saat berhenti", "QA", today));
+        game.save();
+        assertEquals(2, game.getIssuerWatch(id).getJSONArray("events").length());
+        assertTrue(game.setIssuerWatch(id, true).getBoolean("enabled"));
+        assertEquals(2, game.getIssuerWatch(id).getJSONArray("events").length());
+    }
+
+    @Test public void issuerWatchReportsDeadlineAfterCatchupWithoutRepeatingItOnSave() throws Exception {
+        TradingFacade game = game();
+        var stock = game.getCatalog().getById("IDX:BBCA");
+        BigDecimal price = stock.getCurrentPrice().getAmount();
+        game.getPersonalAccount().addPosition(new Position("BBCA", "IDX", Currency.IDR, 1000, price, price));
+        var today = game.getClock().getCurrentDate();
+        var agenda = new ShareholderMeetingAgenda("QA-WATCH-CATCHUP", "IDX:BBCA", "Agenda QA", "QA", today);
+        game.getCorporateService().registerAgenda(agenda);
+        game.setIssuerWatch("IDX:BBCA", true);
+
+        game.advanceWorldSecondsForTest(4 * 86_400L);
+        game.save();
+        JSONArray events = game.getIssuerWatch("IDX:BBCA").getJSONArray("events");
+        int expired = 0;
+        for (int i = 0; i < events.length(); i++) if ("watch:IDX:BBCA:vote:QA-WATCH-CATCHUP".equals(events.getJSONObject(i).getString("id"))) {
+            assertEquals("EXPIRED", events.getJSONObject(i).getString("revision"));
+            expired++;
+        }
+        assertEquals(1, expired);
+        assertTrue(game.load());
+        game.save();
+        assertEquals(events.length(), game.getIssuerWatch("IDX:BBCA").getJSONArray("events").length());
     }
 
     @Test public void normalCooldownImportantBypassClockRollbackAndNewRun() throws Exception {
@@ -204,6 +267,7 @@ public class NotificationJournalTest {
         JSONArray events = game.getNotificationSnapshot().getJSONArray("events");
         for (int i = 0; i < events.length(); i++) if (events.getJSONObject(i).getString("id").equals("split:" + action.getId())) eventFound = true;
         assertTrue(eventFound);
+        saved.remove("splitChanges");
         saved.remove("splitExecutions");
         service.restoreState(saved);
         assertFalse(service.receivedSplit(action.getId(), personal.getId()));

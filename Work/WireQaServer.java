@@ -47,7 +47,8 @@ public final class WireQaServer {
         } else if (!facade.startOrResume() && !facade.hasPendingBackupRecoveryOffer()) {
             throw new IllegalStateException("QA save needs recovery; refusing reset");
         }
-        if (!facade.hasPendingBackupRecoveryOffer()) facade.generateNpcLiquidity();
+        if (!facade.hasPendingBackupRecoveryOffer() && Boolean.parseBoolean(System.getProperty("qa.startupLiquidity", "true")))
+            facade.generateNpcLiquidity();
         TradingWebBridge bridge = new TradingWebBridge(facade);
         Map<String, Method> methods = new LinkedHashMap<>();
         for (Method method : TradingWebBridge.class.getDeclaredMethods()) {
@@ -85,6 +86,8 @@ public final class WireQaServer {
                             response = new JSONObject().put("success", true).put("timestamp", facade.getGameTimestamp()).toString().getBytes(StandardCharsets.UTF_8);
                         } else if ("reloadSave".equals(action)) {
                             response = new JSONObject().put("success", facade.load()).toString().getBytes(StandardCharsets.UTF_8);
+                        } else if ("reconcileSave".equals(action)) {
+                            response = new JSONObject().put("success", facade.reconcileAll()).toString().getBytes(StandardCharsets.UTF_8);
                         } else if ("offsetRealClock".equals(action)) {
                             long elapsed = request.getLong("elapsedMs");
                             if (elapsed < 0 || elapsed > 2592000000L) throw new IllegalArgumentException("QA elapsed out of range");
@@ -180,6 +183,9 @@ public final class WireQaServer {
                             : filename.endsWith(".jpg") || filename.endsWith(".jpeg") ? "image/jpeg"
                             : filename.endsWith(".webp") ? "image/webp" : "text/html; charset=utf-8";
                 }
+            } catch (Error error) {
+                error.printStackTrace(System.err);
+                throw error;
             } catch (Exception error) {
                 status = 400;
                 Throwable cause = error.getCause() == null ? error : error.getCause();

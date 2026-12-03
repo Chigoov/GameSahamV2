@@ -23,6 +23,7 @@ import com.tradingglobal3d.core.multiasset.*;
 import com.tradingglobal3d.core.npc.MarketEngine;
 import com.tradingglobal3d.core.npc.NpcAgent;
 import com.tradingglobal3d.core.npc.NpcStrategyType;
+import com.tradingglobal3d.core.notifications.IssuerWatch;
 import com.tradingglobal3d.core.player.PlayerProgressManager;
 import com.tradingglobal3d.core.replay.*;
 import com.tradingglobal3d.core.research.*;
@@ -63,6 +64,7 @@ import java.util.*;
 public final class TradingFacade {
     private GameMode gameMode;
     private String runId = java.util.UUID.randomUUID().toString();
+    private EarningsRelease earningsRelease;
     private Money weeklyBaselineNetWorth = null;
     private com.tradingglobal3d.core.career.PerformancePeriod weeklyPerformance;
     private com.tradingglobal3d.core.career.PerformancePeriod runPerformance;
@@ -144,9 +146,11 @@ public final class TradingFacade {
             report = reconcileOfflineElapsed(now - lastRealTimeAnchor, now, true);
         if (gameMode == GameMode.INTERNAL_MARKET) settleDueIpoListings(clock.getCurrentDate());
         this.lastRealTimeAnchor = Math.max(lastRealTimeAnchor, now);
-        installmentLoanManager.processRealTimeAccrual(now);
+        installmentLoanManager.processRealTimeAccrual(now, companyManager::isInsolventAccount);
         if (foreground) finishCompanyAbsence(now, report);
         clock.setForeground(foreground);
+        if (gameMode == GameMode.INTERNAL_MARKET && earningsRelease == null)
+            earningsRelease = EarningsRelease.schedule(runId, clock.getCurrentDate());
         persistFinancialMutation();
     }
 
@@ -183,6 +187,7 @@ public final class TradingFacade {
     private final FundBuilderService fundBuilder = new FundBuilderService();
     private final MultiAssetTradingService multiAssetTrading = new MultiAssetTradingService(fundBuilder);
     private final CorporateActionService corporateService = new CorporateActionService();
+    private IssuerWatch issuerWatch = new IssuerWatch();
     private final RiskComplianceService riskService = new RiskComplianceService();
     private final HistoricalReplayEngine replayEngine = new HistoricalReplayEngine();
     private final PlayerProgressManager progressManager = new PlayerProgressManager();
@@ -349,7 +354,7 @@ public final class TradingFacade {
     };
 
     private void configureSaveValidation() {
-        saveManager.setStateValidator(savedStateValidator);
+        saveManager.setReadOnlyStateValidator(savedStateValidator);
     }
 
     public synchronized long getLastRealTimeAnchor() { return lastRealTimeAnchor; }
@@ -387,7 +392,7 @@ public final class TradingFacade {
             gameSeconds += batchSeconds;
             cursor = batchTarget;
             if (checkpoint && cursor < target) {
-                installmentLoanManager.processRealTimeAccrual(cursor);
+                installmentLoanManager.processRealTimeAccrual(cursor, companyManager::isInsolventAccount);
                 lastRealTimeAnchor = cursor;
                 // ponytail: keep the first recovery point, then coalesce fast batches; the five-second budget is checked only at complete economic boundaries.
                 if (lastCheckpointNanos == 0 || System.nanoTime() - lastCheckpointNanos >= 5_000_000_000L) {
@@ -657,6 +662,154 @@ public final class TradingFacade {
         JSONObject result = companyManager.executeCapitalTransfer(requestId, companyId, toCompany, getPersonalAccount(), companyAccount, amount, version, ledger, clock.getGameTimestamp());
         persistFinancialMutation();
         return result;
+    }
+
+    public synchronized JSONObject previewCompanyInsolvency(String companyId) throws JSONException {
+        var company = companyManager.getCompany(companyId);
+        if (company == null || getPersonalAccount() == null)
+            throw new IllegalArgumentException("Perusahaan tidak ditemukan");
+        Account account = accounts.get(company.getAccountId());
+        if (account == null || account.getType() != AccountType.COMPANY)
+            throw new IllegalStateException("Akun perusahaan tidak dapat diverifikasi");
+        JSONObject existing = company.getInsolvency();
+        if (existing != null) {
+            JSONArray reasons = new JSONArray().put("Pengajuan pailit perusahaan sudah tercatat.");
+            if (!company.isClosedByInsolvency() && account.getPositions().values().stream()
+                    .anyMatch(position -> position.getQuantity() != 0))
+                reasons.put("Penyelesaian menunggu penjualan aset perusahaan.");
+            if (!company.isClosedByInsolvency() && account.getPositions().entrySet().stream().anyMatch(entry -> {
+                Instrument instrument = catalog.getById(entry.getKey());
+                return instrument != null && entry.getValue().getQuantity() % instrument.getLotSize() != 0;
+            })) reasons.put("Sisa di bawah satu lot menunggu pembelian oleh akun ritel.");
+            if (!company.isClosedByInsolvency() && hasUnreceivedCompanyDividend(account.getId()))
+                reasons.put("Penyelesaian menunggu hasil dividen yang tercatat.");
+            return new JSONObject().put("success", true).put("companyId", companyId).put("companyName", company.getName())
+                    .put("asOf", clock.getGameTimestamp()).put("eligible", false).put("receipt", existing)
+                    .put("blockers", reasons);
+        }
+
+        long now = clock.getGameTimestamp();
+        BigDecimal usdRate = fxService.getMidRate();
+        Money availableCash = account.getAvailableCash(Currency.IDR)
+                .add(new Money(account.getAvailableCash(Currency.USD).getAmount().multiply(usdRate), Currency.IDR));
+        Money assetEstimate = account.getTotalPortfolioValue(Currency.IDR, usdRate).subtract(availableCash);
+        Money payroll = company.getPayrollArrears();
+        Money due = payroll;
+        Money liabilities = payroll;
+        Long oldest = company.getOldestVerifiedPayrollDueAt();
+        boolean datesVerified = !company.hasPayrollArrearsWithoutDueDate();
+        JSONArray loans = new JSONArray();
+        JSONArray loanVersions = new JSONArray();
+        JSONArray unsupportedClaims = new JSONArray();
+        for (LoanContract loan : installmentLoanManager.getLoansForAccount(account.getId())) {
+            if (loan.isClosed()) continue;
+            if (loan.getCollateralId() != null || !"LOAN-CORP-01".equals(loan.getProductId()))
+                unsupportedClaims.put(loan.getId());
+            LoanContract.DueBalance balance = loan.getDueBalance(now);
+            due = due.add(balance.amount());
+            liabilities = liabilities.add(loan.getTotalPayoffAmount());
+            datesVerified &= balance.datesVerified();
+            if (balance.oldestDueAt() != null && (oldest == null || balance.oldestDueAt() < oldest))
+                oldest = balance.oldestDueAt();
+            loans.put(new JSONObject().put("id", loan.getId()).put("outstanding", loan.getTotalPayoffAmount().getAmount())
+                    .put("due", balance.amount().getAmount()).put("collateralId", loan.getCollateralId() == null
+                            ? JSONObject.NULL : loan.getCollateralId()));
+            loanVersions.put(new JSONArray().put(loan.getId()).put(loan.getTotalPayoffAmount().getAmount().toPlainString())
+                    .put(balance.amount().getAmount().toPlainString()).put(balance.oldestDueAt()).put(loan.getCollateralId()));
+        }
+        JSONArray assetVersions = new JSONArray();
+        JSONArray unsupportedAssets = new JSONArray();
+        for (String id : new TreeSet<>(account.getPositions().keySet())) {
+            Position position = account.getPosition(id);
+            Instrument instrument = catalog.getById(id);
+            if (position.getQuantity() != 0 && (instrument == null || !instrument.isTradable()))
+                unsupportedAssets.put(id);
+            assetVersions.put(new JSONArray().put(id).put(position.getQuantity()).put(position.getCurrentPrice().toPlainString()));
+        }
+        for (var item : collectionManager.getAllItems()) {
+            if (!item.isOwned() || !account.getId().equals(item.getOwnerAccountId())) continue;
+            unsupportedAssets.put(item.getId());
+            assetEstimate = assetEstimate.add(item.getCurrentValuation());
+            Money arrears = item.getMaintenanceArrears();
+            assetVersions.put(new JSONArray().put(item.getId()).put(item.getCurrentValuation().getAmount().toPlainString())
+                    .put(arrears.getAmount().toPlainString()).put(item.getPledgedLoanId()));
+            if (arrears.isPositive()) {
+                liabilities = liabilities.add(arrears);
+                due = due.add(arrears);
+                datesVerified = false;
+            }
+        }
+        Money marginIdr = riskService.getMarginDebt(account.getId(), Currency.IDR);
+        Money marginUsd = riskService.getMarginDebt(account.getId(), Currency.USD);
+        Money shortLiability = riskService.getTotalShortLiability(account.getId(), catalog, usdRate);
+        boolean marginOrShort = marginIdr.isPositive() || marginUsd.isPositive() || shortLiability.isPositive();
+        boolean assetsVerified = !marginOrShort && usdRate.signum() > 0;
+        if (marginOrShort) {
+            liabilities = liabilities.add(marginIdr)
+                    .add(new Money(marginUsd.getAmount().multiply(usdRate), Currency.IDR)).add(shortLiability);
+        }
+        boolean aged = datesVerified && oldest != null && oldest <= now - 3L * 86_400_000L;
+        boolean cashShortfall = availableCash.isLessThan(due);
+        boolean balanceSheetDeficit = availableCash.add(assetEstimate).isLessThan(liabilities);
+        JSONArray blockers = new JSONArray();
+        if (gameMode != GameMode.INTERNAL_MARKET) blockers.put("Pengajuan pailit hanya tersedia di pasar internal.");
+        if (companyManager.belongsToHolding(companyId)) blockers.put("Usaha berada dalam holding.");
+        if (account.isFrozen()) blockers.put("Akun perusahaan sedang dibekukan.");
+        if (!orderManager.getActiveOrdersForAccount(account.getId()).isEmpty()
+                || account.getReservedCash(Currency.IDR).isPositive() || account.getReservedCash(Currency.USD).isPositive())
+            blockers.put("Ada order atau dana tertahan yang masih harus diselesaikan.");
+        if (!assetsVerified) blockers.put("Aset atau kewajiban marjin dan posisi short belum dapat diverifikasi.");
+        if (unsupportedAssets.length() > 0) blockers.put("Ada aset yang jalur realisasinya belum dapat diverifikasi.");
+        if (unsupportedClaims.length() > 0) blockers.put("Ada klaim pinjaman yang jalur penyelesaiannya belum dapat diverifikasi.");
+        if (!datesVerified) blockers.put("Tanggal jatuh tempo sebagian kewajiban belum dapat diverifikasi.");
+        else if (!aged) blockers.put("Belum ada kewajiban yang menunggak selama 3 hari game.");
+        if (!cashShortfall) blockers.put("Kas mencukupi kewajiban yang sudah jatuh tempo.");
+        if (!balanceSheetDeficit) blockers.put("Kas dan estimasi aset mencukupi seluruh kewajiban.");
+        String version = new JSONArray().put(companyId)
+                .put(account.getAvailableCash(Currency.IDR).getAmount().toPlainString())
+                .put(account.getAvailableCash(Currency.USD).getAmount().toPlainString())
+                .put(availableCash.getAmount().toPlainString()).put(assetEstimate.getAmount().toPlainString())
+                .put(payroll.getAmount().toPlainString()).put(oldest).put(datesVerified).put(aged)
+                .put(company.getStaffVersion()).put(assetVersions).put(loanVersions).put(blockers).toString();
+        return new JSONObject().put("success", true).put("companyId", companyId).put("companyName", company.getName())
+                .put("asOf", now).put("version", version).put("currency", "IDR").put("assetEstimateBasis", "PORTFOLIO_AND_COLLECTION_MARKS")
+                .put("eligible", blockers.length() == 0).put("blockers", blockers)
+                .put("availableCash", availableCash.getAmount()).put("assetEstimate", assetEstimate.getAmount())
+                .put("totalLiabilities", liabilities.getAmount()).put("dueLiabilities", due.getAmount())
+                .put("payrollArrears", payroll.getAmount()).put("loans", loans)
+                .put("unsupportedAssets", unsupportedAssets).put("unsupportedClaims", unsupportedClaims)
+                .put("oldestVerifiedDueAt", oldest == null ? JSONObject.NULL : oldest)
+                .put("dueDatesVerified", datesVerified).put("agedArrears", aged)
+                .put("cashShortfall", cashShortfall).put("balanceSheetDeficit", balanceSheetDeficit);
+    }
+
+    public synchronized JSONObject submitCompanyInsolvency(String companyId, String requestId, String version) throws JSONException {
+        if (requestId == null || requestId.trim().isEmpty() || requestId.length() > 160 || version == null || version.trim().isEmpty())
+            throw new IllegalArgumentException("Identitas atau versi tinjauan pailit tidak sah");
+        var company = companyManager.getCompany(companyId);
+        if (company == null) throw new IllegalArgumentException("Perusahaan tidak ditemukan");
+        JSONObject previous = company.getInsolvency();
+        if (previous != null) {
+            if (!requestId.equals(previous.getString("requestId")) || !version.equals(previous.getString("version")))
+                throw new IllegalStateException("Pengajuan pailit perusahaan sudah tercatat");
+            if (saveWriteFailure != null && !recoveryRequired && !worldReconciliationPending && !worldReconciliationFailed)
+                persistFinancialMutation();
+            requirePlayerFinancialWritesAvailable();
+            return previous;
+        }
+        requirePlayerFinancialWritesAvailable();
+        JSONObject preview = previewCompanyInsolvency(companyId);
+        if (!version.equals(preview.getString("version")) || !preview.getBoolean("eligible"))
+            return new JSONObject().put("success", false).put("status", "REVIEW_REQUIRED").put("preview", preview);
+        long now = clock.getGameTimestamp();
+        long startsAt = clock.getCurrentDate().plusDays(1).atStartOfDay(java.time.ZoneOffset.ofHours(7))
+                .toInstant().toEpochMilli();
+        JSONObject receipt = new JSONObject().put("success", true).put("status", "IN_SETTLEMENT")
+                .put("companyId", companyId).put("requestId", requestId).put("version", version)
+                .put("acceptedAt", now).put("startsAt", startsAt).put("review", preview);
+        company.recordInsolvency(receipt);
+        persistFinancialMutation();
+        return receipt;
     }
 
     public synchronized JSONObject multiAssetOrder(String requestId, String id, boolean buy, long quantity, String version) throws JSONException {
@@ -929,8 +1082,10 @@ public final class TradingFacade {
         this.skipDayReceipts.clear();
         this.strategyLabs.clear();
         this.runId = java.util.UUID.randomUUID().toString();
+        this.earningsRelease = mode == GameMode.INTERNAL_MARKET ? EarningsRelease.schedule(runId, clock.getCurrentDate()) : null;
         this.firmManager.reset();
         this.corporateService.reset(clock.getCurrentDate());
+        this.issuerWatch = new IssuerWatch();
         this.riskService.reset();
         this.fundBuilder.reset();
         this.multiAssetTrading.reset();
@@ -1157,6 +1312,30 @@ public final class TradingFacade {
         return new JSONObject().put("run", runId).put("events",
                 com.tradingglobal3d.core.notifications.NotificationSnapshot.capture(this));
     }
+
+    public synchronized JSONObject getIssuerWatch(String instrumentId) throws JSONException {
+        if (instrumentId != null) requireInstrument(instrumentId);
+        return new JSONObject().put("success", true).put("instrumentId", instrumentId == null ? JSONObject.NULL : instrumentId)
+                .put("enabled", instrumentId != null && issuerWatch.isEnabled(instrumentId))
+                .put("events", issuerWatch.history(runId, instrumentId));
+    }
+
+    public synchronized JSONObject setIssuerWatch(String instrumentId, boolean enabled) throws JSONException {
+        requirePlayerFinancialWritesAvailable();
+        requireInstrument(instrumentId);
+        if (gameMode != GameMode.INTERNAL_MARKET || getPersonalAccount() == null)
+            throw new IllegalStateException("Pantauan emiten hanya tersedia di pasar internal");
+        if (issuerWatch.isEnabled(instrumentId) != enabled) {
+            JSONObject previous = issuerWatch.exportState(issuerWatch.currentJournal());
+            issuerWatch.setEnabled(this, instrumentId, enabled);
+            try { persistFinancialMutation(); }
+            catch (RuntimeException error) {
+                issuerWatch = IssuerWatch.restore(previous, catalog);
+                throw error;
+            }
+        }
+        return getIssuerWatch(instrumentId);
+    }
     public synchronized String getRunId() { return runId; }
     private Runnable notificationCommitListener;
     public synchronized void setNotificationCommitListener(Runnable listener) { notificationCommitListener = listener; }
@@ -1316,6 +1495,8 @@ public final class TradingFacade {
     }
 
     private String orderSectorAccessError(Order order, Account account, Instrument instrument) {
+        if (account.getType() == AccountType.COMPANY && companyManager.isInsolventAccount(account.getId()))
+            return "Perdagangan akun usaha berhenti karena pengajuan pailit";
         if (account.getType() != AccountType.PERSONAL || gameMode == GameMode.HISTORICAL_REPLAY
                 || isSectorUnlocked(instrument.getSector(), instrument.getExchange())
                 || (order.isSell() && order.getRequestId().startsWith("MARGIN-LIQ-"))) return null;
@@ -1446,7 +1627,8 @@ public final class TradingFacade {
                     || clock.getCurrentTime().isBefore(LocalTime.of(9, 0)) || !clock.getCurrentTime().isBefore(LocalTime.of(16, 0)))
                 throw new IllegalStateException("Instrumen atau sesi replay tidak tersedia pada waktu ini");
         }
-        String accessError = orderSectorAccessError(order, acc, inst);
+        String accessError = systemLiquidation && order.isSell() && acc.getType() == AccountType.COMPANY
+                ? null : orderSectorAccessError(order, acc, inst);
         if (accessError != null) {
             order.setStatus(OrderStatus.REJECTED, clock == null ? null : clock.getGameTimestamp());
             if (!openingQueuedOrder) orderManager.registerOrder(order);
@@ -1943,7 +2125,18 @@ public final class TradingFacade {
             if (researchService != null) {
                 researchService.processDailyAutoRenewal(getPersonalAccount(), ledger, clock.getGameTimestamp());
             }
-            return researchService.getNewsFeed(clock.getGameTimestamp(), Math.max(lastRealTimeAnchor, realTimeClock.millis())).toString();
+            JSONArray source = researchService.getNewsFeed(clock.getGameTimestamp(), Math.max(lastRealTimeAnchor, realTimeClock.millis()));
+            if (earningsRelease == null) return source.toString();
+            JSONArray projected = new JSONArray();
+            long now = clock.getGameTimestamp() + clock.getGameMsRemainder();
+            if (!recoveryRequired && saveWriteFailure == null && !worldReconciliationFailed && earningsRelease.published(now))
+                projected.put(earningsRelease.article(now));
+            // NEWS-02 stays in the research service and save for sentiment and historical read IDs.
+            for (int i = 0; i < source.length(); i++) {
+                JSONObject article = source.getJSONObject(i);
+                if (!"NEWS-02".equals(article.optString("id"))) projected.put(article);
+            }
+            return projected.toString();
         } catch (Exception e) {
             return "[]";
         }
@@ -1970,7 +2163,28 @@ public final class TradingFacade {
     }
 
     public synchronized List<CalendarEvent> getCalendar() {
-        return gameMode != GameMode.HISTORICAL_REPLAY && careerManager.hasRank(CareerRank.SENIOR_ANALYST) ? researchService.getCalendarEvents() : Collections.emptyList();
+        return gameMode != GameMode.HISTORICAL_REPLAY && careerManager.hasRank(CareerRank.SENIOR_ANALYST)
+                ? researchService.getCalendarEvents() : Collections.emptyList();
+    }
+
+    public synchronized List<CalendarEvent> getCalendarForDisplay() {
+        List<CalendarEvent> source = getCalendar();
+        return earningsRelease == null ? source : source.stream().filter(event -> !"CAL-01".equals(event.getId()))
+                .collect(java.util.stream.Collectors.toList());
+    }
+
+    public synchronized JSONObject getIssuerEarningsRelease(String instrumentId, String releaseId) throws JSONException {
+        if (earningsRelease == null || !EarningsRelease.INSTRUMENT.equals(instrumentId)
+                || (releaseId != null && !releaseId.equals(earningsRelease.id())) || recoveryRequired)
+            return new JSONObject().put("success", false).put("code", "NOT_FOUND");
+        if (saveWriteFailure != null || worldReconciliationFailed)
+            return new JSONObject().put("success", false).put("code", "TEMPORARY");
+        return earningsRelease.detail(clock.getGameTimestamp() + clock.getGameMsRemainder());
+    }
+
+    public synchronized JSONObject getEarningsAgenda() throws JSONException {
+        return earningsRelease == null || recoveryRequired || saveWriteFailure != null || worldReconciliationFailed
+                ? null : earningsRelease.agenda(clock.getGameTimestamp() + clock.getGameMsRemainder());
     }
 
     public synchronized boolean subscribeTerminal(TerminalTier tier) {
@@ -2764,7 +2978,7 @@ public final class TradingFacade {
         // Operasional harian perusahaan (payroll pegawai dan pendapatan usaha dengan pengali makro sektor)
         for (com.tradingglobal3d.core.business.OperatingCompany comp : companyManager.getAllCompanies()) {
             Account compAccount = accounts.get(comp.getAccountId());
-            if (compAccount != null) {
+            if (compAccount != null && comp.isOperating()) {
                 companyManager.processDailyOperations(compAccount, comp, ledger, now, getSectorPieMultiplier());
                 periodicMissionManager.recordActivity("COMPANY:" + comp.getId() + ":" + clock.getCurrentDate(), "COMPANY_OPERATION", 1, clock.getCurrentDate());
             }
@@ -2779,8 +2993,8 @@ public final class TradingFacade {
         mutualFundManager.advanceDay(0.0, ledger, now);
 
         // Akrual bunga dan penalti harian pinjaman tenor
-        installmentLoanManager.processRealTimeAccrual(realBoundary);
-        installmentLoanManager.processDailyAccrual(now);
+        installmentLoanManager.processRealTimeAccrual(realBoundary, companyManager::isInsolventAccount);
+        installmentLoanManager.processDailyAccrual(now, companyManager::isInsolventAccount);
 
         // Perpanjangan otomatis paket terminal riset jika jatuh tempo (A05)
         if (researchService != null) {
@@ -2826,7 +3040,7 @@ public final class TradingFacade {
         return report;
     }
 
-    private void processCalendarActions(LocalDate nextDate) {
+    private boolean processCalendarActions(LocalDate nextDate) {
         if (researchService != null && catalog != null) {
             researchService.evaluateNewsTargets(catalog, nextDate.minusDays(1));
             researchService.ensureDailyNewsSchedule(nextDate, catalog, clock.getGameTimestamp());
@@ -2861,7 +3075,7 @@ public final class TradingFacade {
         }
 
         // 2. Eksekusi otomatis aksi korporasi yang jatuh tempo pada hari berikutnya
-        if (gameMode == GameMode.HISTORICAL_REPLAY) return;
+        if (gameMode == GameMode.HISTORICAL_REPLAY) return false;
         for (com.tradingglobal3d.core.corporate.CorporateAction ca : corporateService.getCorporateActions()) {
             if (!ca.isExecuted() && !ca.isCancelled() && !ca.getExecutionDate().isAfter(nextDate)) {
                 String approval = corporateService.getApprovalStatus(ca);
@@ -2905,7 +3119,115 @@ public final class TradingFacade {
         if (researchService != null && clock != null) {
             researchService.generateDailyProceduralNews(nextDate, clock.getGameTimestamp(), catalog, macroIndex);
         }
+        try { return settleRealizedCompanyInsolvencies(); }
+        catch (JSONException error) { throw new IllegalStateException("Penyelesaian pailit gagal", error); }
+    }
 
+    private boolean settleRealizedCompanyInsolvencies() throws JSONException {
+        Account owner = getPersonalAccount();
+        if (owner == null) return false;
+        long now = clock.getGameTimestamp();
+        boolean changed = false;
+        for (var company : companyManager.getAllCompanies()) {
+            if (company.isOperating() || company.isClosedByInsolvency()) continue;
+            Account account = accounts.get(company.getAccountId());
+            if (account == null) throw new IllegalStateException("Akun usaha pailit tidak ditemukan");
+            JSONObject receipt = company.getInsolvency();
+            if (now < receipt.getLong("startsAt")) continue;
+            for (String id : new TreeSet<>(account.getPositions().keySet())) {
+                Position position = account.getPosition(id);
+                Instrument instrument = catalog.getById(id);
+                if (instrument == null || position.getQuantity() <= 0 || !clock.isTradingOpenFor(instrument.getExchange())) continue;
+                OrderBook book = marketEngine.getBook(id);
+                if (book == null || book.getHaltState() != TradingHaltState.NORMAL) continue;
+                long saleQuantity = position.getQuantity() - position.getQuantity() % instrument.getLotSize();
+                if (saleQuantity == 0) {
+                    JSONObject realization = realizeInsolvencyOddLot(account, position, instrument, now);
+                    if (realization != null) {
+                        company.recordInsolvencyRealization(realization);
+                        changed = true;
+                    }
+                    continue;
+                }
+                String orderId = "INSOLVENCY-" + new JSONArray().put(company.getId()).put(id).put(now);
+                Order sale = new Order(orderId, orderId, account.getId(), id, OrderSide.SELL, OrderType.MARKET,
+                        null, null, saleQuantity, now, null);
+                MatchingEngine matching = marketEngine.getMatchingEngine();
+                JSONObject quote = matching.previewOrder(sale, account, instrument, book, now, accounts);
+                if (!quote.getBoolean("success")) continue;
+                long fillable = quote.getLong("estimatedFillQuantity");
+                fillable -= fillable % instrument.getLotSize();
+                if (fillable == 0) continue;
+                if (fillable < saleQuantity) sale = new Order(orderId, orderId, account.getId(), id,
+                        OrderSide.SELL, OrderType.MARKET, null, null, fillable, now, null);
+                if (!matching.canFillPlayerGreedily(sale, instrument, book, accounts)
+                        || matching.validateCounterparties(sale, account, instrument, book, accounts) != null) continue;
+                MatchingEngine.OrderResult result = submitOrder(sale, false, true);
+                changed |= !result.fills.isEmpty();
+                for (TradeFill fill : result.fills) {
+                    Money net = fill.getTotalAmount();
+                    if (fill.getSellerFee() != null) net = net.subtract(fill.getSellerFee());
+                    company.recordInsolvencyRealization(new JSONObject().put("fillId", fill.getFillId())
+                            .put("instrumentId", id).put("shares", fill.getQuantity()).put("timestamp", fill.getTimestamp())
+                            .put("currency", net.getCurrency().name()).put("net", net.getAmount()));
+                }
+            }
+            Money usd = account.getAvailableCash(Currency.USD);
+            if (usd.isPositive() && fxService.getMidRate().signum() > 0) {
+                String fxId = "INSOLVENCY-FX-" + new JSONArray().put(company.getId()).put(now);
+                FxQuote quote = new FxQuote(fxId, fxService.getMidRate(), now);
+                var result = fxService.executeConversion(fxId, account, quote, Currency.USD, Currency.IDR, usd, now, ledger);
+                changed |= result.isSuccess;
+                if (result.isSuccess) company.recordInsolvencyRealization(new JSONObject()
+                        .put("conversionId", fxId).put("timestamp", now)
+                        .put("usd", usd.getAmount()).put("idrNet", result.preview.netToAmount.getAmount()));
+            }
+            boolean hasCollections = collectionManager.getAllItems().stream()
+                    .anyMatch(item -> item.isOwned() && account.getId().equals(item.getOwnerAccountId()));
+            if (hasCollections || hasUnreceivedCompanyDividend(account.getId())) continue;
+            companyManager.settleRealizedInsolvency(company, account, owner,
+                    installmentLoanManager.getLoansForAccount(account.getId()), ledger, now);
+            changed |= company.isClosedByInsolvency();
+        }
+        return changed;
+    }
+
+    private JSONObject realizeInsolvencyOddLot(Account seller, Position holding, Instrument instrument, long now) throws JSONException {
+        Account buyer = accounts.get("ACC-NPC-RETAIL-01");
+        Money price = instrument.getCurrentPrice();
+        long shares = holding.getQuantity();
+        String instrumentId = instrument.getId();
+        if (buyer == null || buyer == seller || buyer.isFrozen() || !instrument.isTradable() || !price.isPositive()
+                || getCommittedShares(seller.getId(), instrumentId) != 0) return null;
+        Money proceeds = price.multiply(BigDecimal.valueOf(shares));
+        if (buyer.getAvailableCash(price.getCurrency()).isLessThan(proceeds)) return null;
+
+        Position debitShares = holding.copy();
+        debitShares.addSell(shares, price.getAmount());
+        Position buyerHolding = buyer.getPosition(instrumentId);
+        Position creditShares = buyerHolding == null
+                ? new Position(instrument.getTicker(), instrument.getExchange().name(), price.getCurrency(), 0,
+                        BigDecimal.ZERO, price.getAmount())
+                : buyerHolding.copy();
+        creditShares.addBuy(shares, price.getAmount());
+        String id = "INSOLVENCY-ODD-" + new JSONArray().put(seller.getId()).put(instrumentId).put(now);
+        if (ledger.isRequestProcessed(id + "-BUY") || ledger.isRequestProcessed(id + "-SELL"))
+            throw new IllegalStateException("Bukti realisasi sisa lot sudah ada");
+
+        // ponytail: one existing funded retail counterparty; wait for its cash instead of creating a second order book.
+        ledger.recordMutation(id + "-BUY", buyer, LedgerEntryType.TRADE_BUY, proceeds, false, now, "Pembelian sisa lot dari usaha pailit");
+        ledger.recordMutation(id + "-SELL", seller, LedgerEntryType.TRADE_SELL, proceeds, true, now, "Realisasi sisa lot usaha pailit");
+        seller.addPosition(debitShares);
+        buyer.addPosition(creditShares);
+        return new JSONObject().put("id", id).put("type", "ODD_LOT_TRANSFER").put("instrumentId", instrumentId)
+                .put("shares", shares).put("timestamp", now).put("currency", price.getCurrency().name())
+                .put("net", proceeds.getAmount());
+    }
+
+    private boolean hasUnreceivedCompanyDividend(String accountId) {
+        return corporateService.getCorporateActions().stream().anyMatch(action ->
+                action.getType() == CorporateActionType.CASH_DIVIDEND && !action.isExecuted() && !action.isCancelled()
+                        && Optional.ofNullable(corporateService.getRecordedShares(action.getId(), accountId)).orElse(0L) > 0);
     }
 
     public synchronized void evaluateTriggers() {
@@ -3000,7 +3322,7 @@ public final class TradingFacade {
         publishWorldProgress(startTimestamp, total, remaining, "PROCESSING");
         // Lifecycle cannot change event boundaries or trigger outcomes.
         LocalDate initialDate = clock.getCurrentDate();
-        boolean marginChanged = processMarginRisk(Math.max(0, realEnd - Math.floorDiv(
+        boolean financialStateChanged = processMarginRisk(Math.max(0, realEnd - Math.floorDiv(
                 Math.addExact(Math.multiplyExact(total, 1000L), clock.getGameMsRemainder()), GameClock.FOREGROUND_GAME_SECONDS_PER_REAL_SECOND)));
 
         while (remaining > 0) {
@@ -3036,7 +3358,7 @@ public final class TradingFacade {
                 clock.advanceGameSeconds(step - 1);
                 settleDay(Math.max(0, eventReal));
                 clock.advanceGameSeconds(1);
-                processCalendarActions(clock.getCurrentDate());
+                financialStateChanged |= processCalendarActions(clock.getCurrentDate());
                 if (gameMode == GameMode.HISTORICAL_REPLAY && replayEngine.isReplayActive()) {
                     replayEngine.synchronizeToDate(clock.getCurrentDate());
                 }
@@ -3111,10 +3433,10 @@ public final class TradingFacade {
             if (clock.getCurrentTime().getMinute() % 15 == 0 || remaining == 0) {
                 multiAssetTrading.updateValuations(catalog, fxService, accounts, clock.getGameTimestamp());
             }
-            marginChanged |= processMarginRisk(Math.max(0, eventReal));
+            financialStateChanged |= processMarginRisk(Math.max(0, eventReal));
         }
         publishWorldProgress(startTimestamp, total, remaining, "PROCESSED");
-        if (marginChanged && !deferSave) persistFinancialMutation();
+        if (financialStateChanged && !deferSave) persistFinancialMutation();
         return !initialDate.equals(clock.getCurrentDate());
     }
 
@@ -3185,7 +3507,12 @@ public final class TradingFacade {
         configureSaveValidation();
         if (recoveryRequired || clock == null || getPersonalAccount() == null)
             throw new IOException("Save belum dapat ditulis; pulihkan salinan valid terlebih dahulu");
-        saveManager.save(captureRuntimeState(false));
+        String nextWatchJournal = issuerWatch.nextJournal(this, realTimeClock.millis());
+        SaveState saved = captureRuntimeState(false);
+        if (nextWatchJournal != null)
+            saved.getRuntimeState().put("issuerWatch", issuerWatch.exportState(nextWatchJournal));
+        saveManager.save(saved);
+        issuerWatch.acceptJournal(nextWatchJournal);
         saveWriteFailure = null;
         } catch (Exception error) {
             saveWriteFailure = error.getMessage() == null ? error.toString() : error.getMessage();
@@ -3225,6 +3552,7 @@ public final class TradingFacade {
         JSONObject npcLedgerSummary = ledger.exportNpcSummary();
         if (npcLedgerSummary != null) runtime.put("npcLedgerSummary", npcLedgerSummary);
         runtime.put("runId", runId);
+        if (earningsRelease != null) runtime.put("earningsRelease", earningsRelease.exportState());
         runtime.put("macroIndex", macroIndex);
         if (weeklyPerformance != null) runtime.put("weeklyPerformance", weeklyPerformance.exportState());
         if (runPerformance != null) runtime.put("runPerformance", runPerformance.exportState());
@@ -3245,6 +3573,8 @@ public final class TradingFacade {
         runtime.put("fundPlans", fundBuilder.exportState());
         runtime.put("multiAssetTrading", multiAssetTrading.exportState());
         runtime.put("corporate", corporateService.exportState());
+        if (issuerWatch.currentJournal() != null)
+            runtime.put("issuerWatch", issuerWatch.exportState(issuerWatch.currentJournal()));
         JSONArray labs = new JSONArray();
         for (StrategyLabSandbox lab : strategyLabs.values()) labs.put(lab.exportState());
         runtime.put("strategyLabs", labs);
@@ -3295,10 +3625,13 @@ public final class TradingFacade {
         acceptingBackupRecovery = true;
         try {
             if (!load()) throw new IllegalStateException("Cadangan tidak dapat dipulihkan");
+            resumeWorld();
             pendingBackupRecoveryOffer = false;
             backupRecoveryOffer = null;
-            resumeWorld();
-        } finally { acceptingBackupRecovery = false; }
+        } finally {
+            acceptingBackupRecovery = false;
+            if (pendingBackupRecoveryOffer) recoveryRequired = true;
+        }
     }
 
     public synchronized void rejectBackupRecovery() {
@@ -3311,18 +3644,8 @@ public final class TradingFacade {
 
     public synchronized boolean load() {
         configureSaveValidation();
-        SaveManager.LoadResult res;
-        if (acceptingBackupRecovery) {
-            try {
-                String backupContent = saveManager.readBackupContent();
-                SaveState backupState = saveManager.readValidatedState(backupContent);
-                res = new SaveManager.LoadResult(backupState, SaveManager.LoadSource.BACKUP_RECOVERED, "Memuat dari backup terkonfirmasi");
-            } catch (Exception e) {
-                res = saveManager.load();
-            }
-        } else {
-            res = saveManager.load();
-        }
+        // A retry can resume a valid primary checkpoint written by the first confirmation.
+        SaveManager.LoadResult res = saveManager.load(ledger.getEntries());
         if (!res.isSuccess()) return false;
 
         SaveState state = res.getState();
@@ -3354,6 +3677,8 @@ public final class TradingFacade {
         Map<String, JSONObject> restoredSkipReceipts = new LinkedHashMap<>();
         Map<String, StrategyLabSandbox> restoredLabs = new LinkedHashMap<>();
         InstrumentCatalog restoredCatalog;
+        IssuerWatch restoredIssuerWatch;
+        EarningsRelease restoredEarnings = null;
         CompanyAbsence restoredCompanyAbsence = null;
         try {
             GameClock validatedClock = new GameClock(state.getGameDate(), state.getGameTime());
@@ -3370,6 +3695,10 @@ public final class TradingFacade {
             }
             if (personalAccounts != 1) throw new IllegalArgumentException("Save harus memiliki satu akun personal");
             JSONObject runtime = state.getRuntimeState();
+            if (runtime.has("earningsRelease")) {
+                if (state.getGameMode() != GameMode.INTERNAL_MARKET) throw new IllegalArgumentException("Laporan di luar pasar internal");
+                restoredEarnings = EarningsRelease.restore(runtime.getJSONObject("earningsRelease"), runtime.getString("runId"));
+            }
             if (runtime.has("companyAbsence")) {
                 JSONObject savedAbsence = runtime.getJSONObject("companyAbsence");
                 LocalDate startDate = LocalDate.parse(savedAbsence.getString("startDate"));
@@ -3414,6 +3743,7 @@ public final class TradingFacade {
             }
             int savedCatalogVersion = runtime.has("catalog") ? runtime.getJSONObject("catalog").optInt("catalogVersion", 1) : InstrumentCatalog.STATE_VERSION;
             restoredCatalog = catalogForSave(runtime, validationOnly);
+            restoredIssuerWatch = IssuerWatch.restore(runtime.optJSONObject("issuerWatch"), restoredCatalog);
             if (savedCatalogVersion == 1 && runtime.has("catalog")
                     && runtime.getJSONObject("catalog").optInt("catalogVersion", 1) == InstrumentCatalog.STATE_VERSION) {
                 Account dealer = null;
@@ -3586,7 +3916,9 @@ public final class TradingFacade {
         }
         if (validationOnly) return true;
         this.runId = state.getRuntimeState().optString("runId", "LEGACY-" + java.util.UUID.nameUUIDFromBytes((state.getGameDate() + ":" + state.getLedgerEntries().size()).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        this.earningsRelease = restoredEarnings;
         this.catalog = restoredCatalog;
+        this.issuerWatch = restoredIssuerWatch;
         bindResearchInstrumentAccess();
         corporateService.bindShareSupplyCatalog(restoredCatalog);
         this.strategyLabs.clear(); this.strategyLabs.putAll(restoredLabs);
@@ -3935,6 +4267,7 @@ public final class TradingFacade {
         // Sertakan ekuitas perusahaan operasional milik pemain (100% owned) dikurangi utang perusahaan (D02)
         if (companyManager != null) {
             for (com.tradingglobal3d.core.business.OperatingCompany comp : companyManager.getAllCompanies()) {
+                if (comp.isClosedByInsolvency()) continue;
                 Account compAccount = accounts.get(comp.getAccountId());
                 if (compAccount != null) {
                     Money compVal = compAccount.getTotalPortfolioValue(Currency.IDR, usdRate);
@@ -3997,11 +4330,74 @@ public final class TradingFacade {
                 .put("weeklyHistory", new JSONArray(performanceHistory.toString()));
     }
 
+    private static long issuerDisclosureMinimum(long outstanding) {
+        return (outstanding - 1) / 100 + 1;
+    }
+
+    private JSONObject shareholderRights(Instrument instrument, long personalShares) throws JSONException {
+        long outstanding = instrument.getSharesOutstanding();
+        boolean eligible = gameMode == GameMode.INTERNAL_MARKET && instrument.isTradable() && outstanding > 0
+                && getPersonalAccount() != null
+                && !corporateService.isTreasuryHolder(personalAccountId, instrument.getId());
+        if (!eligible) return new JSONObject().put("available", false);
+        long agenda = outstanding / 20 + (outstanding % 20 == 0 ? 0 : 1);
+        long extraordinary = outstanding / 4 + (outstanding % 4 == 0 ? 0 : 1);
+        long control = outstanding / 2 + 1;
+        return new JSONObject().put("available", true)
+                .put("agendaShortfall", Math.max(0, agenda - personalShares))
+                .put("extraordinaryShortfall", Math.max(0, extraordinary - personalShares))
+                .put("controlShortfall", Math.max(0, control - personalShares))
+                .put("nextRecordingDate", clock.getCurrentDate().plusDays(1).toString());
+    }
+
+    public synchronized JSONObject submitShareholderProposal(String instrumentId, String kind, String requestId,
+                                                              String title, String resolution) throws JSONException {
+        Instrument instrument = requireInstrument(instrumentId);
+        String threshold = switch (kind) {
+            case "AGENDA" -> "agendaShortfall";
+            case "EXTRAORDINARY" -> "extraordinaryShortfall";
+            default -> throw new IllegalArgumentException("Jenis pengajuan RUPS tidak tersedia");
+        };
+        if (requestId == null || !requestId.matches("[a-zA-Z0-9-]{1,80}") || title == null || resolution == null
+                || title.isBlank() || title.length() > 80 || resolution.isBlank() || resolution.length() > 400)
+            throw new IllegalArgumentException("Isi judul dan usulan secara lengkap");
+
+        String prefix = "RUPS-PLAYER-" + instrument.getId() + "-" + kind + "-";
+        String id = prefix + requestId;
+        ShareholderMeetingAgenda agenda = corporateService.getAgenda(id);
+        if (agenda != null) {
+            if (!title.equals(agenda.getTitle()) || !resolution.equals(agenda.getResolutionText()))
+                throw new IllegalArgumentException("Identitas pengajuan sudah dipakai");
+            if (saveWriteFailure != null && !recoveryRequired && !worldReconciliationPending && !worldReconciliationFailed)
+                persistFinancialMutation();
+            requirePlayerFinancialWritesAvailable();
+        } else {
+            requirePlayerFinancialWritesAvailable();
+            JSONObject rights = getIssuerOwnership(instrumentId).getJSONObject("rights");
+            if (!rights.getBoolean("available") || rights.getLong(threshold) != 0)
+                throw new IllegalStateException("Kepemilikan saat ini belum memenuhi syarat pengajuan");
+            if (corporateService.getAgendas().stream().anyMatch(item -> item.getId().startsWith(prefix) && !item.isClosed()))
+                throw new IllegalStateException("Pengajuan sejenis untuk emiten ini masih berlangsung");
+            agenda = new ShareholderMeetingAgenda(id, instrumentId, title, resolution, clock.getCurrentDate().plusDays(1));
+            corporateService.registerAgenda(agenda);
+            persistFinancialMutation();
+        }
+        return new JSONObject().put("success", true).put("id", id)
+                .put("recordingDate", agenda.getRecordingDate().toString()).put("deadline", agenda.getDeadline().toString());
+    }
+
     public synchronized JSONObject getIssuerOwnership(String instrumentId) throws JSONException {
         Instrument instrument = requireInstrument(instrumentId);
         long outstanding = instrument.getSharesOutstanding(), mapped = 0, shortShares = 0, treasuryMapped = 0;
         String denominatorStatus = outstanding <= 0 ? "INVALID" : "DYNAMIC";
         boolean validDenominator = outstanding > 0;
+        long disclosureMinimum = validDenominator ? issuerDisclosureMinimum(outstanding) : 0;
+        long recordedBelowDisclosure = 0;
+        long recordedRetailShares = 0;
+        Account personal = getPersonalAccount();
+        Position personalPosition = personal == null ? null : personal.getPosition(instrumentId);
+        long personalShares = personalPosition == null ? 0 : personalPosition.getQuantity();
+        long personalRank = 1;
         JSONArray holders = new JSONArray();
         List<Account> ordered = new ArrayList<>(accounts.values());
         ordered.sort(Comparator.comparing(Account::getId));
@@ -4016,10 +4412,16 @@ public final class TradingFacade {
             boolean treasury = corporateService.isTreasuryHolder(account.getId(), instrumentId);
             if (treasury) treasuryMapped = Math.addExact(treasuryMapped, quantity);
             else mapped = Math.addExact(mapped, quantity);
+            if (!treasury && "ACC-NPC-RETAIL-01".equals(account.getId())) recordedRetailShares = Math.max(0, quantity);
+            boolean disclosed = validDenominator && !treasury && quantity >= disclosureMinimum;
+            if (validDenominator && !treasury && quantity > 0 && !disclosed)
+                recordedBelowDisclosure = Math.addExact(recordedBelowDisclosure, quantity);
+            if (!treasury && quantity > personalShares) personalRank++;
             Object percent = validDenominator && !treasury ? BigDecimal.valueOf(quantity).multiply(BigDecimal.valueOf(100))
                     .divide(BigDecimal.valueOf(outstanding), 8, java.math.RoundingMode.HALF_UP) : JSONObject.NULL;
             holders.put(new JSONObject().put("holderId", account.getId()).put("name", account.getName())
                     .put("accountType", account.getType().name()).put("quantity", quantity).put("percent", percent).put("isTreasury", treasury)
+                    .put("meetsDisclosureThreshold", disclosed)
                     .put("isPersonalPlayer", account.getId().equals(personalAccountId))
                     .put("isClientAccount", account.getType() == AccountType.CLIENT));
         }
@@ -4028,15 +4430,244 @@ public final class TradingFacade {
         boolean complete = reconciled && knownClaims == outstanding && shortShares == 0;
         return new JSONObject().put("success", true).put("instrumentId", instrument.getId())
                 .put("asOf", clock.getGameTimestamp()).put("sharesOutstanding", outstanding)
+                .put("personalShares", personalShares)
+                .put("rights", reconciled ? shareholderRights(instrument, personalShares) : new JSONObject().put("available", false))
+                .put("personalRank", complete && personalShares > 0 ? personalRank : JSONObject.NULL)
                 .put("issuedShares", instrument.getIssuedShares()).put("treasuryShares", instrument.getTreasuryShares())
                 .put("recordedTreasuryShares", treasuryMapped).put("supplyReconciled", reconciled)
                 .put("unknownLegacyShares", validDenominator ? Math.max(0, outstanding - knownClaims) : JSONObject.NULL)
                 .put("denominatorStatus", denominatorStatus).put("registryComplete", complete)
+                .put("recordedBelowDisclosureShares", validDenominator ? recordedBelowDisclosure : JSONObject.NULL)
+                .put("recordedRetailShares", reconciled ? recordedRetailShares : JSONObject.NULL)
                 .put("mappedShares", mapped).put("unmappedShares", validDenominator ? Math.max(0, outstanding - mapped) : JSONObject.NULL)
                 .put("recordedShortShares", shortShares).put("holders", holders)
                 .put("coverage", !validDenominator ? "UNKNOWN" : !reconciled ? "INCONSISTENT" : complete ? "COMPLETE" : "PARTIAL")
                 .put("holderBasis", "RECORDED_ACCOUNT_POSITIONS")
                 .put("coverageNote", "Daftar akun pemegang yang tercatat. Registri seluruh saham beredar belum lengkap; saham yang belum terpetakan tidak diatribusikan ke investor rekaan. Posisi short tidak dihitung sebagai kepemilikan positif.");
+    }
+
+    public synchronized JSONObject getIssuerHolderProfile(String instrumentId, String holderId) throws JSONException {
+        Instrument issuer = requireInstrument(instrumentId);
+        Account holder = accounts.get(holderId);
+        Position stake = holder == null ? null : holder.getPosition(instrumentId);
+        long outstanding = issuer.getSharesOutstanding();
+        if (stake == null || outstanding <= 0 || stake.getQuantity() < issuerDisclosureMinimum(outstanding)
+                || corporateService.isTreasuryHolder(holderId, instrumentId))
+            throw new IllegalArgumentException("Profil pemegang saham tidak tersedia");
+
+        JSONArray positions = new JSONArray();
+        Map<String, Integer> sectorCounts = new TreeMap<>();
+        List<String> ids = new ArrayList<>(holder.getPositions().keySet());
+        Collections.sort(ids);
+        for (String id : ids) {
+            Position position = holder.getPosition(id);
+            Instrument instrument = catalog.getById(id);
+            if (instrument == null || position.getQuantity() <= 0) continue;
+            sectorCounts.merge(instrument.getSector(), 1, Integer::sum);
+            positions.put(new JSONObject().put("instrumentId", id).put("ticker", instrument.getTicker())
+                    .put("name", instrument.getName()).put("sector", instrument.getSector())
+                    .put("shares", position.getQuantity()));
+        }
+        Map<String, Integer> sectorPurchases = new TreeMap<>();
+        Comparator<TradeFill> byTime = Comparator.comparingLong(TradeFill::getTimestamp).thenComparing(TradeFill::getFillId);
+        PriorityQueue<TradeFill> latest = new PriorityQueue<>(byTime);
+        Long tradeCoverageStart = null;
+        for (Instrument instrument : catalog.getAllInstruments()) {
+            OrderBook book = marketEngine.getBook(instrument.getId());
+            if (book == null) continue;
+            for (TradeFill fill : book.getTradeHistory()) {
+                boolean buy = holderId.equals(fill.getBuyAccountId());
+                if (!buy && !holderId.equals(fill.getSellAccountId())) continue;
+                if (tradeCoverageStart == null || fill.getTimestamp() < tradeCoverageStart)
+                    tradeCoverageStart = fill.getTimestamp();
+                if (buy) {
+                    sectorCounts.putIfAbsent(instrument.getSector(), 0);
+                    sectorPurchases.merge(instrument.getSector(), 1, Integer::sum);
+                }
+                latest.add(fill);
+                if (latest.size() > 10) latest.poll();
+            }
+        }
+        List<String> orderedSectors = new ArrayList<>(sectorCounts.keySet());
+        orderedSectors.sort(Comparator.comparingInt((String sector) -> sectorPurchases.getOrDefault(sector, 0)).reversed()
+                .thenComparing(Comparator.comparingInt((String sector) -> sectorCounts.get(sector)).reversed())
+                .thenComparing(Comparator.naturalOrder()));
+        JSONArray sectors = new JSONArray();
+        for (String sector : orderedSectors)
+            sectors.put(new JSONObject().put("sector", sector).put("positions", sectorCounts.get(sector))
+                    .put("purchaseFills", sectorPurchases.getOrDefault(sector, 0)));
+        List<TradeFill> sortedLatest = new ArrayList<>(latest);
+        sortedLatest.sort(byTime.reversed());
+        JSONArray recent = new JSONArray();
+        for (TradeFill fill : sortedLatest) {
+            recent.put(new JSONObject().put("id", fill.getFillId()).put("timestamp", fill.getTimestamp())
+                    .put("instrumentId", fill.getInstrumentId())
+                    .put("shareDelta", holderId.equals(fill.getBuyAccountId()) ? fill.getQuantity() : -fill.getQuantity()));
+        }
+        return new JSONObject().put("success", true).put("instrumentId", instrumentId).put("holderId", holderId)
+                .put("asOf", clock.getGameTimestamp()).put("name", holder.getName())
+                .put("accountType", holder.getType().name()).put("shares", stake.getQuantity())
+                .put("positions", positions).put("sectorCounts", sectors).put("recentTrades", recent)
+                .put("tradeCoverageStart", tradeCoverageStart == null ? JSONObject.NULL : tradeCoverageStart);
+    }
+
+    public synchronized JSONObject previewIssuerOwnershipPurchase(String instrumentId, long lots) throws JSONException {
+        Instrument instrument = requireInstrument(instrumentId);
+        Account personal = getPersonalAccount();
+        if (personal == null) throw new IllegalStateException("Akun pribadi belum siap");
+        int lotSize = instrument.getLotSize();
+        long outstanding = instrument.getSharesOutstanding();
+        Position current = personal.getPosition(instrumentId);
+        long currentShares = current == null ? 0 : current.getQuantity();
+        if (lotSize <= 0 || lots <= 0 || currentShares > outstanding || lots > (outstanding - currentShares) / lotSize)
+            throw new IllegalArgumentException("Jumlah lot di luar saham beredar yang tersedia untuk simulasi");
+        long addedShares = lots * lotSize;
+        long projectedShares = currentShares + addedShares;
+        Money reference = instrument.getCurrentPrice();
+        long now = clock.getGameTimestamp();
+        Order hypothetical = Order.createLimit("OWNERSHIP-PREVIEW", instrumentId, personal.getId(),
+                OrderSide.BUY, reference, addedShares, now);
+        applySectorFeeDiscount(hypothetical, personal, instrument);
+        Money nominal = reference.multiply(BigDecimal.valueOf(addedShares));
+        Money fee = nominal.multiply(resolveOrderFeeRate(hypothetical, personal, instrument, MatchingEngine.BUY_FEE_RATE, false));
+        BigDecimal percent = BigDecimal.valueOf(projectedShares).multiply(BigDecimal.valueOf(100))
+                .divide(BigDecimal.valueOf(outstanding), 8, java.math.RoundingMode.HALF_UP);
+        JSONArray agendas = new JSONArray();
+        for (ShareholderMeetingAgenda agenda : corporateService.getAgendas()) {
+            if (!instrumentId.equals(agenda.getInstrumentId())) continue;
+            agendas.put(new JSONObject().put("id", agenda.getId()).put("recorded", agenda.isRecorded())
+                    .put("closed", agenda.isClosed()).put("recordingDate", agenda.getRecordingDate().toString())
+                    .put("recordedVotes", agenda.isRecorded() ? agenda.getEntitledShares(personal.getId()) : JSONObject.NULL)
+                    .put("potentialVotes", agenda.isRecorded() || agenda.isClosed() ? JSONObject.NULL : projectedShares));
+        }
+        return new JSONObject().put("success", true).put("instrumentId", instrumentId).put("asOf", now)
+                .put("currency", instrument.getCurrency().name()).put("lotSize", lotSize).put("lots", lots)
+                .put("sharesOutstanding", outstanding).put("currentShares", currentShares).put("addedShares", addedShares)
+                .put("projectedShares", projectedShares).put("projectedPercent", percent)
+                .put("referencePrice", reference.getAmount()).put("estimatedFee", fee.getAmount())
+                .put("estimatedCost", nominal.add(fee).getAmount()).put("agendas", agendas);
+    }
+
+    public synchronized JSONObject getIssuerOwnershipHistory(String instrumentId) throws JSONException {
+        Instrument instrument = requireInstrument(instrumentId);
+        OrderBook book = gameMode == GameMode.HISTORICAL_REPLAY ? null : marketEngine.getBook(instrumentId);
+        List<TradeFill> fills = book == null ? Collections.emptyList() : book.getTradeHistory();
+        JSONObject snapshot = getIssuerOwnership(instrumentId);
+        JSONArray holders = snapshot.getJSONArray("holders");
+        Map<String, String> visibleNames = new HashMap<>();
+        for (int i = 0; i < holders.length(); i++) {
+            JSONObject holder = holders.getJSONObject(i);
+            if (holder.getBoolean("meetsDisclosureThreshold"))
+                visibleNames.put(holder.getString("holderId"), holder.getString("name"));
+        }
+        Account personal = getPersonalAccount();
+        if (personal != null) visibleNames.put(personal.getId(), personal.getName());
+
+        List<JSONObject> changes = new ArrayList<>();
+        Long firstTimestamp = null;
+        for (int i = fills.size() - 1; i >= 0; i--) {
+            TradeFill fill = fills.get(i);
+            if (firstTimestamp == null || fill.getTimestamp() < firstTimestamp) firstTimestamp = fill.getTimestamp();
+            String buyer = visibleNames.get(fill.getBuyAccountId());
+            String seller = visibleNames.get(fill.getSellAccountId());
+            if (buyer == null && seller == null) continue;
+            changes.add(new JSONObject().put("id", fill.getFillId()).put("timestamp", fill.getTimestamp())
+                    .put("shares", fill.getQuantity()).put("type", "MATCHED_TRADE")
+                    .put("buyer", buyer == null ? JSONObject.NULL : buyer)
+                    .put("seller", seller == null ? JSONObject.NULL : seller));
+        }
+        if (gameMode != GameMode.HISTORICAL_REPLAY) {
+            for (var change : corporateService.getOwnershipChanges(instrument, visibleNames.keySet(), ledger)) {
+                changes.add(new JSONObject().put("id", change.id()).put("type", change.type())
+                        .put("timestamp", change.timestamp() == null ? JSONObject.NULL : change.timestamp())
+                        .put("executionDate", change.date().toString()).put("holder", visibleNames.get(change.accountId()))
+                        .put("shareDelta", change.delta()));
+            }
+        }
+        changes.sort(Comparator.comparingLong((JSONObject row) -> row.optLong("timestamp", Long.MIN_VALUE)).reversed());
+        return new JSONObject().put("success", true).put("instrumentId", instrument.getId())
+                .put("asOf", clock.getGameTimestamp()).put("source", "RETAINED_TRADES_AND_CORPORATE_RECEIPTS")
+                .put("retainedFillCount", fills.size())
+                .put("firstRetainedAt", firstTimestamp == null ? JSONObject.NULL : firstTimestamp)
+                .put("changes", new JSONArray(changes));
+    }
+
+    public synchronized JSONObject getIssuerRightsHistory(String instrumentId) throws JSONException {
+        Instrument instrument = requireInstrument(instrumentId);
+        Account personal = getPersonalAccount();
+        if (personal == null) throw new IllegalStateException("Akun pribadi belum siap");
+        JSONArray calendar = new JSONArray();
+        JSONArray history = new JSONArray();
+        if (gameMode != GameMode.HISTORICAL_REPLAY) {
+            LocalDate date = clock.getCurrentDate();
+            for (ShareholderMeetingAgenda agenda : corporateService.getAgendas()) {
+                if (!instrumentId.equals(agenda.getInstrumentId())) continue;
+                calendar.put(new JSONObject().put("id", agenda.getId()).put("type", "SHAREHOLDER_MEETING")
+                        .put("title", agenda.getTitle()).put("recordingDate", agenda.getRecordingDate().toString())
+                        .put("deadline", agenda.getDeadline().toString())
+                        .put("status", agenda.isClosed() ? "CLOSED" : agenda.isRecorded() ? "OPEN" : "UPCOMING")
+                        .put("recordedShares", agenda.isRecorded() ? agenda.getEntitledShares(personal.getId()) : JSONObject.NULL)
+                        .put("canVote", agenda.canVote(personal.getId(), date)).put("result", agenda.getResult()));
+            }
+            for (CorporateAction action : corporateService.getCorporateActions()) {
+                String key = action.getTicker().contains(":") ? action.getTicker()
+                        : (action.getCurrency() == Currency.USD ? "US:" : "IDX:") + action.getTicker();
+                if (!instrument.getId().equals(key)) continue;
+                Long recordedShares = corporateService.getRecordedShares(action.getId(), personal.getId());
+                calendar.put(new JSONObject().put("id", action.getId()).put("type", action.getType().name())
+                        .put("recordingDate", action.getRecordingDate().toString())
+                        .put("executionDate", action.getExecutionDate().toString())
+                        .put("recordedShares", recordedShares == null ? JSONObject.NULL : recordedShares)
+                        .put("approval", corporateService.getApprovalStatus(action))
+                        .put("status", action.isCancelled() ? "CANCELLED" : action.isExecuted() ? "EXECUTED" : "UPCOMING"));
+                if (action.getType() == CorporateActionType.CASH_DIVIDEND) {
+                    LedgerEntry payment = ledger.getProcessedEntry("DIV-" + action.getId() + "-" + personal.getId());
+                    if (payment != null && payment.getType() == LedgerEntryType.DIVIDEND && payment.isCredit()
+                            && personal.getId().equals(payment.getAccountId())) {
+                        history.put(new JSONObject().put("id", payment.getRequestId()).put("type", "DIVIDEND_RECEIVED")
+                                .put("timestamp", payment.getTimestamp()).put("amount", payment.getAmount().getAmount())
+                                .put("shares", recordedShares == null ? JSONObject.NULL : recordedShares)
+                                .put("currency", payment.getCurrency().name()));
+                    }
+                } else if (corporateService.receivedSplit(action.getId(), personal.getId())) {
+                    JSONObject row = new JSONObject().put("id", action.getId()).put("type", action.getType().name())
+                            .put("executionDate", action.getExecutionDate().toString()).put("ratio", action.getValueOrRatio());
+                    var change = corporateService.getSplitChange(action.getId(), personal.getId());
+                    if (change != null) row.put("sharesBefore", change.before()).put("sharesAfter", change.after())
+                            .put("timestamp", change.timestamp() == null ? JSONObject.NULL : change.timestamp());
+                    history.put(row);
+                }
+            }
+            JSONArray offers = corporateService.getOffers(personal, date);
+            for (int i = 0; i < offers.length(); i++) {
+                JSONObject offer = offers.getJSONObject(i);
+                if (!instrument.getId().equals(offer.getString("instrumentId"))) continue;
+                String offerId = offer.getString("id");
+                String kind = offer.getString("kind");
+                calendar.put(new JSONObject().put("id", offerId).put("type", kind)
+                        .put("recordingDate", offer.getString("recordDate")).put("deadline", offer.getString("deadline"))
+                        .put("executionDate", offer.getString("settlementDate")).put("status", offer.getString("status"))
+                        .put("entitledShares", offer.getLong("entitledShares")).put("availableShares", offer.getLong("availableShares")));
+                if (!"RIGHTS_ISSUE".equals(kind)) continue;
+                JSONArray requests = offer.getJSONArray("participations");
+                for (int j = 0; j < requests.length(); j++) {
+                    JSONObject request = requests.getJSONObject(j);
+                    if (!"SETTLED".equals(request.getString("status"))) continue;
+                    String id = request.getString("requestId");
+                    LedgerEntry payment = ledger.getProcessedEntry("RIGHTS-PAY-" + id);
+                    if (payment == null || payment.getType() != LedgerEntryType.TRADE_BUY || payment.isCredit()
+                            || !personal.getId().equals(payment.getAccountId())) continue;
+                    history.put(new JSONObject().put("id", id).put("offerId", offerId).put("type", "RIGHTS_EXERCISED")
+                            .put("shares", request.getLong("shares")).put("timestamp", payment.getTimestamp())
+                            .put("amount", payment.getAmount().getAmount()).put("currency", payment.getCurrency().name()));
+                }
+                long expired = offer.getLong("expiredShares");
+                if (expired > 0) history.put(new JSONObject().put("id", offerId).put("type", "RIGHTS_EXPIRED")
+                        .put("shares", expired).put("executionDate", LocalDate.parse(offer.getString("deadline")).plusDays(1).toString()));
+            }
+        }
+        return new JSONObject().put("success", true).put("instrumentId", instrument.getId())
+                .put("asOf", clock.getGameTimestamp()).put("calendar", calendar).put("history", history);
     }
 
     public synchronized JSONObject getChartData(String instrumentId, String timeframe) throws JSONException {
@@ -4963,6 +5594,7 @@ public final class TradingFacade {
         } else {
             com.tradingglobal3d.core.business.OperatingCompany comp = companyManager.getCompany(companyId);
             if (comp == null) throw new IllegalArgumentException("Perusahaan tidak ditemukan: " + companyId);
+            requireOpenCompanyLoanAccount(comp.getAccountId());
             targetAccount = accounts.get(comp.getAccountId());
             cashflowLimit = comp.getLastRealizedRevenue();
         }
@@ -4989,6 +5621,7 @@ public final class TradingFacade {
         } else {
             com.tradingglobal3d.core.business.OperatingCompany comp = companyManager.getCompany(companyId);
             if (comp == null) throw new IllegalArgumentException("Perusahaan tidak ditemukan: " + companyId);
+            requireOpenCompanyLoanAccount(comp.getAccountId());
             targetAccount = accounts.get(comp.getAccountId());
             cashflowLimit = comp.getLastRealizedRevenue();
         }
@@ -5034,10 +5667,16 @@ public final class TradingFacade {
         return payLoan(java.util.UUID.randomUUID().toString(), loanId, amount);
     }
 
+    private void requireOpenCompanyLoanAccount(String accountId) {
+        if (companyManager.isInsolventAccount(accountId))
+            throw new IllegalStateException("Pinjaman usaha ditangani melalui penyelesaian pailit");
+    }
+
     public synchronized JSONObject payLoan(String requestId, String loanId, Money amount) throws JSONException {
         requirePlayerFinancialWritesAvailable();
         LoanContract loan = installmentLoanManager.getLoan(loanId);
         if (loan == null) throw new IllegalArgumentException("Kontrak pinjaman tidak ditemukan: " + loanId);
+        requireOpenCompanyLoanAccount(loan.getAccountId());
         Account acc = accounts.get(loan.getAccountId());
         if (acc == null) throw new IllegalStateException("Akun peminjam tidak ditemukan");
         long now = clock != null ? clock.getGameTimestamp() : System.currentTimeMillis();
@@ -5058,6 +5697,7 @@ public final class TradingFacade {
         requirePlayerFinancialWritesAvailable();
         LoanContract loan = installmentLoanManager.getLoan(loanId);
         if (loan == null) throw new IllegalArgumentException("Kontrak pinjaman tidak ditemukan: " + loanId);
+        requireOpenCompanyLoanAccount(loan.getAccountId());
         Account acc = accounts.get(loan.getAccountId());
         if (acc == null) throw new IllegalStateException("Akun peminjam tidak ditemukan");
         long now = clock != null ? clock.getGameTimestamp() : System.currentTimeMillis();
@@ -5073,6 +5713,7 @@ public final class TradingFacade {
         requirePlayerFinancialWritesAvailable();
         LoanContract loan = installmentLoanManager.getLoan(loanId);
         if (loan == null) throw new IllegalArgumentException("Kontrak pinjaman tidak ditemukan: " + loanId);
+        requireOpenCompanyLoanAccount(loan.getAccountId());
         long now = clock != null ? clock.getGameTimestamp() : System.currentTimeMillis();
         JSONObject receipt = loan.restructure(additionalDays, now);
         careerManager.penalizeReputation(5);
@@ -5408,6 +6049,7 @@ public final class TradingFacade {
 
         Money companyEquityVal = Money.zero(Currency.IDR);
         for (com.tradingglobal3d.core.business.OperatingCompany comp : companyManager.getAllCompanies()) {
+            if (comp.isClosedByInsolvency()) continue;
             Account compAccount = accounts.get(comp.getAccountId());
             if (compAccount != null) {
                 Money cVal = compAccount.getTotalPortfolioValue(Currency.IDR, usdRate);
@@ -5505,7 +6147,7 @@ public final class TradingFacade {
         }
 
         for (var company : companyManager.getAllCompanies()) {
-            if (company.getPayrollArrears().isPositive()) {
+            if (!company.isClosedByInsolvency() && company.getPayrollArrears().isPositive()) {
                 blockers.put("Bayar tunggakan gaji pegawai usaha (" + company.getName() + ")");
                 break;
             }
@@ -5569,6 +6211,7 @@ public final class TradingFacade {
                 try {
                     saveManager.restorePrestigeBackup(backup);
                     if (!load()) throw new IllegalStateException("Backup tidak dapat dimuat");
+                    saveWriteFailure = null;
                 } catch (Exception restoreFailure) {
                     recoveryRequired = true;
                     throw new IllegalStateException("Prestige gagal dan perlu pemulihan dari " + backup, restoreFailure);

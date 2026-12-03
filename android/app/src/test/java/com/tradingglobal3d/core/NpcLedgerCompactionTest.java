@@ -14,6 +14,44 @@ import java.util.Set;
 import static org.junit.Assert.*;
 
 public class NpcLedgerCompactionTest {
+    @Test public void onlyProvenLargeNpcPairsAreSummarizedAndLegacySummaryKeepsItsTotals() throws Exception {
+        var ledger = new EconomyLedger();
+        var buyer = new Account("ACC-LEAGUE-NPC-01", "NPC buyer", AccountType.FIRM, null);
+        var seller = new Account("ACC-LEAGUE-NPC-02", "NPC seller", AccountType.FIRM, null);
+        var player = new Account("player", "Player", AccountType.PERSONAL, null);
+        var npc = Set.of(buyer.getId(), seller.getId());
+        var price = Money.of(500_000_000, Currency.IDR);
+        ledger.recordMutation("capital", buyer, LedgerEntryType.INITIAL_CAPITAL, Money.of(2_000_000_000, Currency.IDR), true, 0, "Modal");
+        var buy = ledger.recordMutation("BUY-FILL-A", buyer, LedgerEntryType.TRADE_BUY, price, false, 1, "Beli 100 BBCA");
+        ledger.recordMutation("BUY-FEE-A", buyer, LedgerEntryType.TRANSACTION_FEE, Money.of(1, Currency.IDR), false, 1, "Biaya");
+        var sell = ledger.recordMutation("SELL-FILL-A", seller, LedgerEntryType.TRADE_SELL, price, true, 1, "Jual 100 BBCA");
+        ledger.recordMutation("SELL-FEE-A", seller, LedgerEntryType.TRANSACTION_FEE, Money.of(1, Currency.IDR), false, 1, "Biaya");
+        var playerCounterparty = ledger.recordMutation("BUY-FILL-P", buyer, LedgerEntryType.TRADE_BUY, price, false, 2, "Beli 100 BBCA");
+        ledger.recordMutation("BUY-FEE-P", buyer, LedgerEntryType.TRANSACTION_FEE, Money.of(1, Currency.IDR), false, 2, "Biaya");
+        var playerFill = ledger.recordMutation("SELL-FILL-P", player, LedgerEntryType.TRADE_SELL, price, true, 2, "Jual 100 BBCA");
+        for (int i = 0; i < 11; i++) {
+            ledger.recordMutation("NPC-B-" + i, buyer, LedgerEntryType.DEPOSIT, Money.of(1, Currency.IDR), true, 3, "QA");
+            ledger.recordMutation("NPC-S-" + i, seller, LedgerEntryType.DEPOSIT, Money.of(1, Currency.IDR), true, 3, "QA");
+        }
+        var recent = ledger.getEntriesForAccount(buyer.getId());
+        recent = recent.subList(recent.size() - 10, recent.size());
+        int count = ledger.getEntryCount();
+        ledger.compactNpcTrades(npc);
+        assertNull(ledger.getProcessedEntry(buy.getRequestId()));
+        assertNull(ledger.getProcessedEntry(sell.getRequestId()));
+        assertSame(playerCounterparty, ledger.getProcessedEntry(playerCounterparty.getRequestId()));
+        assertSame(playerFill, ledger.getProcessedEntry(playerFill.getRequestId()));
+        assertTrue(ledger.getEntriesForAccount(buyer.getId()).containsAll(recent));
+        var restored = new EconomyLedger();
+        restored.restoreEntries(ledger.getEntries());
+        restored.restoreNpcSummary(ledger.exportNpcSummary(), npc);
+        restored.compactNpcTrades(npc);
+        assertEquals(count, restored.getEntryCount());
+        assertTrue(restored.reconcile(buyer, Currency.IDR));
+        assertTrue(restored.reconcile(seller, Currency.IDR));
+        assertTrue(restored.reconcile(player, Currency.IDR));
+    }
+
     @Test public void repeatedCompactionAndValidatedRestoreKeepTheSameRecentWindow() throws Exception {
         var ledger = new EconomyLedger();
         var npc = new Account("NPC", "NPC", AccountType.FIRM, null);
