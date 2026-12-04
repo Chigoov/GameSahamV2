@@ -668,57 +668,37 @@
         if (sponsorClaimPending) return;
         if (!cachedClaimSponsorBtn) cachedClaimSponsorBtn = document.getElementById('btn-claim-sponsor');
         if (!cachedQaSponsor) cachedQaSponsor = document.getElementById('btn-qa-sponsor');
-        const claimSponsorBtn = cachedClaimSponsorBtn;
         const qaSponsor = cachedQaSponsor;
         if (!latestDailySponsor) return;
+        let unavailable = '';
         if (latestDailySponsor.alreadyClaimed || !latestDailySponsor.eligible) {
             const nextMs = latestDailySponsor.nextClaimAt;
-            if (!Number.isFinite(nextMs)) {
-                if (claimSponsorBtn) { claimSponsorBtn.disabled = true; claimSponsorBtn.textContent = 'Waktu klaim belum tersedia'; }
-                return;
-            }
-            const remaining = Math.max(0, nextMs - Date.now());
-            if (remaining === 0) {
-                if (claimSponsorBtn) {
-                    claimSponsorBtn.disabled = false;
-                    claimSponsorBtn.textContent = 'Klaim Bantuan Sponsor';
+            if (!Number.isFinite(nextMs)) unavailable = 'Waktu klaim belum tersedia';
+            else {
+                const seconds = Math.max(0, Math.ceil((nextMs - Date.now()) / 1000));
+                if (seconds > 0) {
+                    const pad = n => String(n).padStart(2, '0');
+                    unavailable = `Klaim berikutnya ${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`;
                 }
-                if (qaSponsor) {
-                    qaSponsor.disabled = false;
-                    qaSponsor.setAttribute('aria-label', 'Klaim bantuan sponsor harian');
-                }
-                return;
-            }
-            const hours = Math.floor(remaining / 3600000);
-            const mins = Math.floor((remaining % 3600000) / 60000);
-            const secs = Math.floor((remaining % 60000) / 1000);
-            const pad = n => String(n).padStart(2, '0');
-            const countdownStr = `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
-            if (claimSponsorBtn) {
-                claimSponsorBtn.disabled = true;
-                claimSponsorBtn.textContent = `Klaim berikutnya ${countdownStr}`;
-            }
-            if (qaSponsor) {
-                qaSponsor.disabled = true;
-                qaSponsor.setAttribute('aria-label', `Sudah diklaim hari ini. Klaim berikutnya ${countdownStr}`);
-            }
-        } else {
-            if (claimSponsorBtn) {
-                claimSponsorBtn.disabled = false;
-                claimSponsorBtn.textContent = `Klaim ${latestDailySponsor.grantAmountFormatted || 'Rp 25.000.000'}`.trim();
-            }
-            if (qaSponsor) {
-                qaSponsor.disabled = false;
-                qaSponsor.setAttribute('aria-label', `Klaim Hibah Sponsor ${latestDailySponsor.grantAmountFormatted || ''}`.trim());
-            }
-            const sponsorCard = document.getElementById('home-sponsor-card');
-            if (sponsorCard && latestDailySponsor.grantAmountFormatted) {
-                const pill = sponsorCard.querySelector('.change-pill');
-                if (pill) pill.textContent = '+' + latestDailySponsor.grantAmountFormatted;
-                const pDesc = sponsorCard.querySelector('p');
-                if (pDesc) pDesc.textContent = `Klaim modal gratis ${latestDailySponsor.grantAmountFormatted} (termasuk bonus streak login) setiap hari bursa untuk modal trading.`;
             }
         }
+        const amount = latestDailySponsor.grantAmountFormatted;
+        const claimLabel = amount ? `Klaim ${amount}` : 'Klaim bantuan sponsor';
+        for (const button of [cachedClaimSponsorBtn, document.getElementById('btn-sponsor-modal-claim')]) {
+            if (!button) continue;
+            button.disabled = Boolean(unavailable);
+            button.textContent = unavailable || claimLabel;
+        }
+        if (qaSponsor) {
+            qaSponsor.disabled = Boolean(unavailable);
+            qaSponsor.setAttribute('aria-label', unavailable || claimLabel);
+        }
+        const pill = document.querySelector('#home-sponsor-card .change-pill');
+        if (pill && amount) pill.textContent = '+' + amount;
+        const modalAmount = document.getElementById('sponsor-modal-amount');
+        if (modalAmount && amount) modalAmount.textContent = amount;
+        const streak = document.getElementById('sponsor-modal-streak');
+        if (streak) streak.textContent = latestDailySponsor.streakCount + (latestDailySponsor.streakBroken ? ' hari game · rentetan terputus' : ' hari game');
     }
     let activeReceiptRequestId = null;
     let activeDetailPositionInstrumentId = null;
@@ -3069,6 +3049,11 @@
         const values = {
             cash: formatMoney(company.cash),
             cashflow: companyCashflowLabel(company.latestOperations) || 'Belum ada laporan',
+            personalCash: latestSnapshot?.personalAccount?.cash?.IDR?.available || '––',
+            netWorth: latestSnapshot?.personalAccount?.netWorth || '––',
+            arrears: formatMoney(company.payrollArrears),
+            funding: formatMoney(company.operatingFundingGap),
+            shortfall: company.fundingShortfallSince || 'Kas cukup pada operasi terakhir atau tanggal belum tercatat',
             date: companyDataDate() || '––'
         };
         panel.querySelectorAll('[data-company-summary]').forEach(value => {
@@ -3355,7 +3340,10 @@
                 card.innerHTML = `<h2 class="card-title">Ringkasan Operasional Perusahaan</h2>`;
                 flowText(card, 'Tingkat skala', `Level ${c.level} (${c.sectorModel || c.sector})`);
                 for (const [field, label] of [
-                    ['cashflow', 'Arus kas bersih · hari terakhir'], ['cash', 'Kas usaha'], ['date', 'Data usaha']
+                    ['cashflow', 'Arus kas bersih · hari terakhir'], ['personalCash', 'Kas pribadi'],
+                    ['cash', 'Kas usaha'], ['netWorth', 'Kekayaan bersih'],
+                    ['arrears', 'Tunggakan gaji'], ['funding', 'Dana tambahan untuk operasi berikutnya'],
+                    ['shortfall', 'Kekurangan kas sejak'], ['date', 'Data usaha']
                 ]) flowText(card, label, '––').querySelector('strong').dataset.companySummary = field;
                 updateCompanySummary(card, c);
                 const projection = node('details');
@@ -3376,6 +3364,11 @@
                     reviewCompanyAction(request);
                 };
                 card.append(upBtn);
+                if (Number(c.operatingFundingGap) > 0) {
+                    card.append(node('p', 'notice', 'Tunggakan gaji mengurangi kekayaan bersih. Dana tambahan menutup kekurangan saat ini, dan hasil operasi berikutnya mengikuti penjualan serta biaya.'));
+                    flowButton(card, 'Tinjau setoran modal', () => openCompanyCapitalModal(c));
+                    flowButton(card, 'Tinjau pengajuan pailit', () => openCompanyInsolvency(c));
+                }
                 contentBox.append(card);
 
             } else if (currentTabId === 'tim') {
@@ -4065,7 +4058,32 @@
         statusMsg.style.margin = '8px 0';
 
         const companyId = generateSafeId('COMP');
+        const forecast = node('section', 'card');
+        function renderFoundingForecast() {
+            forecast.replaceChildren(node('h2', 'card-title', 'Perkiraan sebelum pendirian'));
+            submitBtn.disabled = true;
+            try {
+                const quote = bridgeResult('previewFoundCompany', JSON.stringify({
+                    id: companyId, sector: secSelect.value, capital: capInput.value
+                }));
+                flowText(forecast, 'Modal dari kas pribadi', formatMoney(quote.capital));
+                flowText(forecast, 'Gaji CEO per hari game', formatMoney(quote.payroll));
+                flowText(forecast, 'Biaya operasi per hari game', formatMoney(quote.operations));
+                flowText(forecast, 'Total biaya per 30 menit nyata', formatMoney(quote.dailyFixedCost));
+                flowText(forecast, 'Omzet contoh hari pertama', formatMoney(quote.firstRevenue));
+                flowText(forecast, 'Laba/rugi contoh hari pertama', formatMoney(quote.firstNet));
+                flowText(forecast, 'Kas mulai kurang untuk biaya penuh', quote.firstShortfallDay == null
+                    ? 'Tidak terproyeksi dalam 30 hari game' : `Hari game ke-${quote.firstShortfallDay}`);
+                forecast.append(node('p', 'notice', 'Perkiraan memakai kondisi pasar saat ini. Omzet dan waktu kas habis bisa berubah.'));
+                if (!quote.affordable) flowText(forecast, 'Kas pribadi', 'Belum cukup untuk menyetor modal ini.');
+                submitBtn.disabled = !quote.affordable;
+            } catch (error) {
+                flowText(forecast, 'Perkiraan belum tersedia', error.message);
+            }
+        }
         submitBtn.onclick = () => {
+            renderFoundingForecast();
+            if (submitBtn.disabled) return;
             try {
                 const name = nameInput.value.trim();
                 if (!name) throw new Error('Nama perusahaan wajib diisi');
@@ -4099,9 +4117,11 @@
 
         const sectorPreview = node('div');
         const showSector = () => sectorPreview.replaceChildren(companyArt(secSelect.value));
-        secSelect.addEventListener('change', showSector);
+        secSelect.addEventListener('change', () => { showSector(); renderFoundingForecast(); });
+        capInput.addEventListener('input', renderFoundingForecast);
         showSector();
-        panel.append(nameLabel, nameInput, secLabel, secSelect, sectorPreview, capLabel, capInput, submitBtn, statusMsg);
+        renderFoundingForecast();
+        panel.append(nameLabel, nameInput, secLabel, secSelect, sectorPreview, capLabel, capInput, forecast, submitBtn, statusMsg);
     }
 
     function openCompanyStaffModal(company) {
@@ -5191,7 +5211,43 @@
             createHubRow('🔔', 'Kotak Pesan', 'Riwayat transaksi dan pengumuman bursa', null, () => openNotificationHistoryModal()),
             createHubRow('🔄', 'Mulai Ulang Game', 'Hapus semua progres dan mulai karier baru dari awal', null, () => openNewGameConfirmationModal())
         );
+        g4.list.append(createHubRow('▤', 'Version', 'Catatan pembaruan game', null, openVersionHistory));
         view.append(g4.card);
+    }
+
+    const versionHistory = [
+        {
+            version: '1.01',
+            status: 'Kandidat',
+            changes: [
+                'Riwayat IPO punya subtab sendiri. Daftar penawaran langsung terlihat ketika e-IPO dibuka.',
+                'Tombol kembali dari detail pesanan membawa kamu kembali ke Riwayat IPO.',
+                'Menu Version menampilkan catatan pembaruan game per versi.',
+                'Denda pinjaman dikenakan sebesar 5% sederhana setelah pokok cicilan tertunggak 24 jam nyata. Bunga pinjaman dicatat terpisah.',
+                'Sebelum mendirikan usaha, lihat perkiraan biaya dan daya tahan kas. Ringkasan usaha dan laporan offline menampilkan tunggakan serta akses ke tindakan pemulihan.',
+                'Layar Karier menunjukkan gaji, syarat promosi, dan misi siap klaim. Sponsor menjelaskan reset tengah malam WIB nyata dan rentetan hari game.'
+            ]
+        },
+        {
+            version: '1.0',
+            status: 'Kandidat lokal',
+            changes: [
+                'Paket dasar Game Saham 2D Portrait memuat pasar saham, portofolio, bisnis, dan karier trader.'
+            ]
+        }
+    ];
+
+    function openVersionHistory() {
+        const panel = showFlow('Version');
+        for (const release of versionHistory) {
+            const card = node('section', 'card');
+            const title = node('h2', 'card-title', 'Versi ' + release.version);
+            const list = node('ul');
+            list.style.paddingInlineStart = '1.2em';
+            for (const change of release.changes) list.append(node('li', '', change));
+            card.append(title, node('p', 'flow-intro', release.status), list);
+            panel.append(card);
+        }
     }
 
     function openPrestigeModal() {
@@ -5282,53 +5338,23 @@
         if (deferViewRead(openDailySponsorModal, ...arguments)) return;
         const panel = showFlow('Hadiah Sponsor Harian');
         panel.setAttribute('data-modal-id', 'daily-sponsor-modal');
-        flowText(panel, 'Bantuan Modal Bursa', 'Klaim dana bantuan operasional dari sponsor bursa resmi sekali setiap pergantian hari game.');
 
         const card = node('section', 'card');
-        card.append(node('h2', 'card-title', 'Status Kehadiran & Sponsor'));
-
+        card.append(node('h2', 'card-title', 'Klaim dana sponsor'));
         const sponsor = latestDailySponsor || {};
-        const isClaimed = Boolean(sponsor.alreadyClaimed);
-        const streak = sponsor.streakCount || 1;
-        const amount = sponsor.grantAmountFormatted || sponsor.amount || 'Rp 5.000.000';
-
-        flowText(card, 'Streak Kehadiran', `${streak} hari beruntun`);
-        flowText(card, 'Nominal Bantuan Sponsor', amount);
-        flowText(card, 'Status Hari Ini', isClaimed ? '✓ Sudah Diklaim' : '○ Siap Diklaim');
+        flowText(card, 'Dana sponsor', sponsor.grantAmountFormatted).querySelector('strong').id = 'sponsor-modal-amount';
+        flowText(card, 'Reset klaim', 'Pukul 00.00 WIB dunia nyata');
+        flowText(card, 'Kalender rentetan', 'Hari game · 1 hari game = 30 menit nyata');
+        flowText(card, 'Rentetan saat ini', null).querySelector('strong').id = 'sponsor-modal-streak';
+        card.append(node('p', 'notice', 'Pergantian hari game memengaruhi rentetan. Klaim berikutnya mengikuti tengah malam dunia nyata.'));
+        const claim = node('button', 'btn-primary', 'Klaim bantuan sponsor');
+        claim.type = 'button';
+        claim.id = 'btn-sponsor-modal-claim';
+        claim.disabled = true;
+        claim.onclick = handleClaimSponsor;
+        card.append(claim);
         panel.append(card);
-
-        const actions = node('section', 'card');
-        actions.append(node('h3', 'card-title', 'Tindakan Klaim'));
-
-        if (!isClaimed) {
-            const claimBtn = node('button', 'btn-primary', `Klaim Bantuan Sponsor (${amount})`);
-            claimBtn.type = 'button';
-            claimBtn.style.marginTop = '10px';
-            let claiming = false;
-            claimBtn.onclick = () => {
-                if (claiming) return;
-                claiming = true;
-                claimBtn.disabled = true;
-                claimBtn.textContent = 'Mengklaim dana...';
-                try {
-                    const reqId = 'SPONSOR-' + Date.now();
-                    const res = JSON.parse(bridge.claimDailySponsor(JSON.stringify({ requestId: reqId })));
-                    if (!res.success) throw new Error(res.message);
-                    showGameToast('success', 'Sponsor Berhasil Diklaim!', res.message || `${amount} berhasil masuk ke kas pribadi.`);
-                    refreshSnapshot();
-                    setTimeout(() => { closeFlow(); loadRisetView(); }, 800);
-                } catch(err) {
-                    claiming = false;
-                    claimBtn.disabled = false;
-                    claimBtn.textContent = `Klaim Bantuan Sponsor (${amount})`;
-                    showGameToast('info', 'Klaim Gagal', err.message);
-                }
-            };
-            actions.append(claimBtn);
-        } else {
-            actions.append(node('p', 'notice', 'Anda telah mengklaim jatah sponsor hari ini. Bantuan berikutnya akan tersedia pada pembukaan hari bursa baru.'));
-        }
-        panel.append(actions);
+        updateSponsorCountdown();
     }
 
     function openTutorialModal() {
@@ -7705,8 +7731,9 @@
         panel.append(timeline);
     }
 
-    function openIpoSubscriptionDetail(s) {
+    function openIpoSubscriptionDetail(s, returnTo) {
         const panel = showFlow('Detail Pesanan e-IPO');
+        panel.returnTo = returnTo;
         const identity = node('div', 'portrait-identity');
         identity.append(createIssuerLogo(s), node('strong', '', s.ticker), node('span', '', s.companyName));
         panel.append(identity);
@@ -7759,7 +7786,7 @@
                             refreshSnapshot();
                             showGameToast('success', 'Pemesanan Dibatalkan', `Dana ${s.reservedMoney} telah dikembalikan ke kas pribadi.`);
                             closeFlow();
-                            openIpoCenter();
+                            if (!returnTo) openIpoCenter(s.id);
                         } else {
                             alert(cRes.message || 'Gagal membatalkan');
                             cancelBtn.disabled = false;
@@ -7775,7 +7802,7 @@
 
         const backBtn = node('button', 'btn-secondary', 'Kembali ke Daftar e-IPO');
         backBtn.style.cssText = 'width: 100%; min-height: 48px;';
-        backBtn.onclick = () => { closeFlow(); openIpoCenter(); };
+        backBtn.onclick = () => { closeFlow(); if (!returnTo) openIpoCenter(); };
         panel.append(backBtn);
     }
 
@@ -7958,8 +7985,29 @@
                 .catch(error => { if (panel.isConnected) flowText(panel, 'Belum terselaraskan', error.message); });
             return;
         }
-        
-        // 2. Pesanan IPO Saya (Jika ada)
+        const sectionBar = node('div', 'filter-chips');
+        sectionBar.setAttribute('role', 'group');
+        sectionBar.setAttribute('aria-label', 'Bagian e-IPO');
+        const offersButton = node('button', 'subtab-pill', 'Penawaran');
+        const historyButton = node('button', 'subtab-pill', 'Riwayat IPO');
+        const offersPanel = node('div');
+        const historyPanel = node('div');
+        const showSection = showHistory => {
+            offersPanel.hidden = showHistory;
+            historyPanel.hidden = !showHistory;
+            offersButton.classList.toggle('active', !showHistory);
+            historyButton.classList.toggle('active', showHistory);
+            offersButton.setAttribute('aria-pressed', String(!showHistory));
+            historyButton.setAttribute('aria-pressed', String(showHistory));
+        };
+        offersButton.type = historyButton.type = 'button';
+        offersButton.style.minHeight = historyButton.style.minHeight = '48px';
+        offersButton.onclick = () => showSection(false);
+        historyButton.onclick = () => showSection(true);
+        sectionBar.append(offersButton, historyButton);
+        panel.append(sectionBar, offersPanel, historyPanel);
+        showSection(Boolean(highlightSubscriptionId));
+
         if (bridge.getMyIpoSubscriptions) {
             try {
                 const subs = JSON.parse(bridge.getMyIpoSubscriptions() || '[]');
@@ -7984,13 +8032,17 @@
                             </div>
                             <span style="font-size:0.78rem; font-weight:700; padding:6px 12px; color:var(--teal); border:1px solid var(--teal); border-radius:8px; white-space:nowrap; flex-shrink:0;">Detail ↗</span>
                         `;
-                        row.onclick = () => openIpoSubscriptionDetail(s);
+                        row.onclick = () => openIpoSubscriptionDetail(s, () => openIpoCenter(s.id));
                         mySection.append(row);
                     });
-                    panel.append(mySection);
+                    historyPanel.append(mySection);
                     playUiAccent(mySection.querySelector('[data-latest-subscription]'), '--warning');
-                }
-            } catch (e) {}
+                } else emptyState(historyPanel, 'Belum ada riwayat IPO', 'Pesanan IPO kamu akan tampil di sini.');
+            } catch (e) {
+                flowText(historyPanel, 'Gagal memuat riwayat IPO', e.message);
+            }
+        } else {
+            flowText(historyPanel, 'Riwayat IPO', 'Pesanan IPO belum dapat dimuat.');
         }
 
         // 3. Section Header & 3 Filter Pills: Ongoing, Upcoming, Past (Sesuai gambar beranda_e_ipo_0af308.webp)
@@ -8002,7 +8054,7 @@
                 <span title="Daftar saham penawaran umum perdana" style="color:var(--text-muted); font-size:0.85rem; cursor:help;">ⓘ</span>
             </div>
         `;
-        panel.append(listHeader);
+        offersPanel.append(listHeader);
 
         const filterBar = node('div', 'filter-chips-bar ipo-filters');
         filterBar.style.cssText = 'display:flex; gap:8px; margin-bottom:14px; overflow-x:auto; padding-bottom:4px;';
@@ -8095,8 +8147,7 @@
             filterBar.append(btn);
         });
 
-        panel.append(filterBar);
-        panel.append(cardsContainer);
+        offersPanel.append(filterBar, cardsContainer);
         renderIpoList();
     }
 
@@ -11895,20 +11946,34 @@
 
     document.getElementById('btn-order-history').addEventListener('click', openPortfolioOrders);
 
-    document.getElementById('btn-career').addEventListener('click', () => {
+    function openCareerOverview() {
+        if (deferViewRead(openCareerOverview)) return;
         refreshSnapshot();
         if (latestSnapshot && latestSnapshot.recoveryRequired) return;
         const panel = showFlow('Karier / misi');
         const career = latestSnapshot && latestSnapshot.career;
         if (!career) { flowText(panel, 'Progres', 'Snapshot karier domain belum tersedia.'); return; }
         metricCard(panel,'JABATAN SAAT INI',career.title,`Hari ${career.days} · Reputasi ${career.reputation}/100`);
-        flowText(panel, 'Hari', career.days);
+        flowText(panel, 'Gaji per hari game', formatMoney(career.dailySalaryIdr));
         if (career.nextPromotion) {
             const next = career.nextPromotion;
-            flowText(panel, `Syarat ${next.title}`, `Hari ${next.days}, reputasi ${next.reputation}, kekayaan pribadi ${Number(next.netWorthIdr).toLocaleString('id-ID', {style:'currency',currency:'IDR',maximumFractionDigits:0})}`);
+            const progress = node('section', 'card');
+            progress.append(node('h2', 'card-title', `Syarat ${next.title}`));
+            flowText(progress, 'Hari game', `${career.days} dari ${next.days}`);
+            flowText(progress, 'Reputasi', `${career.reputation} dari ${next.reputation}`);
+            if (Number(next.netWorthIdr) > 0) flowText(progress, 'Kekayaan bersih',
+                `${latestSnapshot.personalAccount?.netWorth || 'Belum tersedia'} dari ${formatMoney(next.netWorthIdr)}`);
+            panel.append(progress);
         }
-        panel.append(node('p','notice','Selesaikan target melalui aktivitas permainan. Promosi dinilai setelah klaim dan penutupan hari.'));
-        career.missions.forEach(mission => {
+        const firstSalary = career.firstSalary;
+        flowText(panel, 'Pembayaran gaji pertama', firstSalary
+            ? `${formatMoney(firstSalary.amount)} · laporan ${firstSalary.reportDate} · penutupan hari game`
+            : 'Jabatan yang sudah bergaji dibayar pada penutupan hari game, pukul 00.00 WIB game.');
+        const claimable = career.missions.filter(mission => mission.completed && !mission.claimed);
+        if (claimable.length) panel.append(node('h2', 'card-title', 'Misi siap diklaim'));
+        const pending = career.missions.filter(mission => !mission.completed || mission.claimed);
+        for (const mission of [...claimable, ...pending]) {
+            if (mission === pending[0]) panel.append(node('h2', 'card-title', 'Misi lainnya'));
             const section = document.createElement('article'); section.className = 'card'; section.dataset.missionId = mission.id;
             const title = document.createElement('h2'); title.textContent = mission.title; section.append(title);
             flowText(section, 'Tujuan', mission.description);
@@ -11938,9 +12003,10 @@
                 });
             }
             panel.append(section);
-        });
+        }
         flowText(panel, 'Progres', 'Misi dinilai dari transaksi dan posisi. Promosi diperiksa setelah klaim dan penutupan hari; XP tidak membuka fitur.');
-    });
+    }
+    document.getElementById('btn-career').addEventListener('click', openCareerOverview);
 
     document.getElementById('btn-reports').addEventListener('click', () => {
         refreshSnapshot();
@@ -12126,12 +12192,31 @@
 
         if (Number(report.companyOperations?.days) > 0) {
             const businessReport = node('details');
-            businessReport.open = report.companyOnly === true;
+            businessReport.open = true;
             businessReport.append(node('summary', '', 'Ringkasan selama pergi'));
             if (report.companyOperations.startDate && report.companyOperations.endDate)
                 flowText(businessReport, 'Periode usaha', `${report.companyOperations.startDate} → ${report.companyOperations.endDate}`);
             flowText(businessReport, 'Hari usaha diproses', String(report.companyOperations.days) + ' hari');
             flowText(businessReport, 'Arus kas operasi', companyCashflowLabel(report.companyOperations));
+            flowText(businessReport, 'Kas pribadi', formatMoney(report.companyOperations.personalCash));
+            flowText(businessReport, 'Kekayaan bersih', formatMoney(report.companyOperations.netWorth));
+            for (const company of report.companyOperations.businesses || []) {
+                const current = node('section', 'card');
+                current.append(node('h3', 'card-title', company.name));
+                flowText(current, 'Kas usaha', formatMoney(company.cash));
+                flowText(current, 'Tunggakan gaji', formatMoney(company.arrears));
+                if (company.fundingShortfallSince) flowText(current, 'Kekurangan kas sejak', company.fundingShortfallSince);
+                if (!company.operating) flowText(current, 'Status usaha', 'Operasi berhenti.');
+                flowButton(current, 'Lihat keuangan usaha', () => {
+                    if (bridge.dismissAbsenceReport) bridge.dismissAbsenceReport();
+                    closeFlow();
+                    refreshSnapshot();
+                    switchTab('firma');
+                    const detail = latestSnapshot?.companySummaries?.find(item => item.id === company.id);
+                    if (detail) openCompanyDetailModal(detail, 'keuangan');
+                });
+                businessReport.append(current);
+            }
             card.append(businessReport);
         }
 
@@ -12906,6 +12991,7 @@
         }
     };
     if (claimSponsorBtn) claimSponsorBtn.addEventListener('click', handleClaimSponsor);
+    document.getElementById('btn-sponsor-details')?.addEventListener('click', openDailySponsorModal);
 
     // Pintasan Bar Aksi Cepat Beranda (Referensi Visual 01 & 03)
     const qaBuy = document.getElementById('btn-qa-buy');

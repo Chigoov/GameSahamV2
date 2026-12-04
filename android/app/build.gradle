@@ -10,8 +10,8 @@ android {
         applicationId "com.tradingglobal3d.mobile"
         minSdk 26
         targetSdk 36
-        versionCode 12
-        versionName "1.0"
+        versionCode 13
+        versionName "1.01"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }

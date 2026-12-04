@@ -133,14 +133,16 @@ public class LoanFinancingPolicy2026RegressionTest {
         // Simulasikan 24 jam nyata (86.400.000 ms) keterlambatan
         // Denda 5% sederhana dari overduePrincipal
         long oneRealDayMs = 86_400_000L;
-        loan.accrueSimplePenalty24hReal(oneRealDayMs);
+        long overdueAt = 1_792_756_800_000L;
+        loan.processRealTimeAccrual(overdueAt);
+        loan.processRealTimeAccrual(overdueAt + oneRealDayMs);
 
         Money expectedPenalty24h = overdue.multiply(new BigDecimal("0.05"));
         assertTrue(expectedPenalty24h.isPositive());
         assertEquals("Denda 24 jam harus 5% sederhana dari cicilan tertunggak", penaltyBeforeReal24h.add(expectedPenalty24h), loan.getAccruedPenalty());
 
         // Simulasikan 48 jam nyata berikutnya (total 2 periode x 5% = 10% sederhana, non-compounding)
-        loan.accrueSimplePenalty24hReal(2 * oneRealDayMs);
+        loan.processRealTimeAccrual(overdueAt + 3 * oneRealDayMs);
         Money expectedPenalty72h = penaltyBeforeReal24h.add(expectedPenalty24h).add(overdue.multiply(new BigDecimal("0.10")));
         assertEquals("Denda tidak boleh majemuk (harus sederhana atas pokok cicilan tertunggak)", expectedPenalty72h, loan.getAccruedPenalty());
     }
@@ -159,7 +161,6 @@ public class LoanFinancingPolicy2026RegressionTest {
         LoanContract loan = manager.getLoan(loanId);
 
         long startRealMs = 1792756800000L;
-        loan.setLastRealPenaltyTimestamp(startRealMs);
 
         // Hari 0: Tidak ada keterlambatan, panggil processRealTimeAccrual setelah 24 jam nyata
         manager.processRealTimeAccrual(startRealMs + 86_400_000L);
@@ -173,13 +174,14 @@ public class LoanFinancingPolicy2026RegressionTest {
 
         // Sekarang alirkan 24 jam nyata (1 periode) melalui alur manajer produksi
         long overdueStartRealMs = startRealMs + 86_400_000L;
+        manager.processRealTimeAccrual(overdueStartRealMs);
         manager.processRealTimeAccrual(overdueStartRealMs + 86_400_000L);
-        Money expectedPenalty = overdue.multiply(new BigDecimal("0.05"));
+        Money expectedPenalty = cash(71_429).multiply(new BigDecimal("2"));
         assertEquals("Denda 5% harus otomatis terakrual lewat loop produksi", penaltyBeforeReal.add(expectedPenalty), loan.getAccruedPenalty());
 
         // Alirkan 48 jam nyata berikutnya (total 2 periode tambahan = 10%)
         manager.processRealTimeAccrual(overdueStartRealMs + 3 * 86_400_000L);
-        Money expectedPenalty3Periods = penaltyBeforeReal.add(expectedPenalty).add(overdue.multiply(new BigDecimal("0.10")));
+        Money expectedPenalty3Periods = penaltyBeforeReal.add(expectedPenalty.multiply(new BigDecimal("3")));
         assertEquals(expectedPenalty3Periods, loan.getAccruedPenalty());
     }
 
@@ -194,7 +196,9 @@ public class LoanFinancingPolicy2026RegressionTest {
 
         // Akrual denda 15% (3 hari nyata x 5% = 15% sederhana)
         // 15% dari pokok tertunggak bisa mencapai Rp 150.000 (melebihi cap lama 5% = Rp 50.000)
-        loan.accrueSimplePenalty24hReal(3 * 86_400_000L);
+        long overdueAt = 1_792_756_800_000L;
+        loan.processRealTimeAccrual(overdueAt);
+        loan.processRealTimeAccrual(overdueAt + 3 * 86_400_000L);
         assertTrue("Denda harus melampaui batas lama 5%", loan.getAccruedPenalty().compareTo(cash(50_000)) > 0);
 
         // Export state ke JSON
@@ -206,7 +210,8 @@ public class LoanFinancingPolicy2026RegressionTest {
         assertEquals(loan.getId(), restored.getId());
         assertEquals(loan.getAccruedPenalty(), restored.getAccruedPenalty());
         assertEquals(loan.getTotalPayoffAmount(), restored.getTotalPayoffAmount());
-        assertEquals(loan.getLastRealPenaltyTimestamp(), restored.getLastRealPenaltyTimestamp());
+        restored.processRealTimeAccrual(overdueAt + 3 * 86_400_000L);
+        assertEquals(loan.getAccruedPenalty(), restored.getAccruedPenalty());
 
         // Pembayaran pada kontrak yang di-restore
         EconomyLedger ledger = new EconomyLedger();

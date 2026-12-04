@@ -68,7 +68,10 @@ public class LoanScheduleRegressionTest {
         assertEquals(day1Interest, s.loan.getAccruedInterest()); assertEquals(cash(0), s.loan.getAccruedPenalty());
         assertEquals(LoanContract.LoanStatus.ACTIVE, s.loan.getStatus());
         s.loan.processDailyAccrual(time(2));
-        assertEquals(cash(71), s.loan.getAccruedPenalty()); assertEquals(cash(142_857), s.loan.getOverduePrincipal());
+        assertEquals(cash(0), s.loan.getAccruedPenalty()); assertEquals(cash(142_857), s.loan.getOverduePrincipal());
+        s.loan.processRealTimeAccrual(time(2));
+        s.loan.processRealTimeAccrual(time(2) + 86_400_000L);
+        assertEquals(cash(7_143), s.loan.getAccruedPenalty());
         assertEquals(LoanContract.LoanStatus.OVERDUE, s.loan.getStatus());
         Money payment = cash(71_000).add(s.loan.getAccruedPenalty()).add(s.loan.getAccruedInterest());
         s.loan.makePayment("PART", s.account, payment, s.ledger, time(2));
@@ -107,10 +110,9 @@ public class LoanScheduleRegressionTest {
         assertEquals(15, s.loan.getSchedule().length());
         s.loan.makePayment("AFTER", s.account, cash(10_000), s.ledger, time(10)); s.invariant();
     }
-    @Test public void lifetimePenaltyCapDoesNotResetWhenPenaltyIsPaid() throws Exception {
+    @Test public void gameDaysAloneNeverAssessPenaltyEvenAfterMaturity() throws Exception {
         Setup s = new Setup(7, 1_000_000); s.loan.processDailyAccrual(time(150));
-        assertEquals(cash(50_000), s.loan.getAccruedPenalty());
-        s.loan.makePayment("PENALTY", s.account, cash(50_000), s.ledger, time(150));
+        assertEquals(cash(0), s.loan.getAccruedPenalty());
         s.loan.processDailyAccrual(time(200)); assertEquals(cash(0), s.loan.getAccruedPenalty()); s.invariant();
     }
     @Test public void oldSaveMigratesDebtAndPaymentReceiptsWithoutInventedCharges() throws Exception {

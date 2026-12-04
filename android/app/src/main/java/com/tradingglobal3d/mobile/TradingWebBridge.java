@@ -1260,6 +1260,15 @@ public final class TradingWebBridge {
     }
 
     @JavascriptInterface
+    public String previewFoundCompany(String jsonRequest) {
+        try {
+            JSONObject req = new JSONObject(jsonRequest);
+            Money capital = new Money(new BigDecimal(req.getString("capital")), Currency.IDR);
+            return facade.previewFoundCompany(req.getString("id"), req.getString("sector"), capital).toString();
+        } catch (Exception error) { return bridgeError(error); }
+    }
+
+    @JavascriptInterface
     public String foundCompany(String jsonRequest) {
         try {
             JSONObject req = new JSONObject(jsonRequest);

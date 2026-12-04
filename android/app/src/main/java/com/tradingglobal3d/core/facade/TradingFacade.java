@@ -140,13 +140,14 @@ public final class TradingFacade {
 
     private void resumeWorld(boolean foreground) {
         long now = realTimeClock.millis();
+        installmentLoanManager.startLegacyPenaltyClock(Math.max(now, lastRealTimeAnchor));
         if (!foreground) markCompanyAbsence(Math.min(now, lastRealTimeAnchor));
         JSONObject report = null;
         if (lastRealTimeAnchor > 0 && now > lastRealTimeAnchor)
             report = reconcileOfflineElapsed(now - lastRealTimeAnchor, now, true);
         if (gameMode == GameMode.INTERNAL_MARKET) settleDueIpoListings(clock.getCurrentDate());
         this.lastRealTimeAnchor = Math.max(lastRealTimeAnchor, now);
-        installmentLoanManager.processRealTimeAccrual(now, companyManager::isInsolventAccount);
+        installmentLoanManager.processRealTimeAccrual(now, clock.getGameTimestamp(), companyManager::isInsolventAccount);
         if (foreground) finishCompanyAbsence(now, report);
         clock.setForeground(foreground);
         if (gameMode == GameMode.INTERNAL_MARKET && earningsRelease == null)
@@ -392,7 +393,7 @@ public final class TradingFacade {
             gameSeconds += batchSeconds;
             cursor = batchTarget;
             if (checkpoint && cursor < target) {
-                installmentLoanManager.processRealTimeAccrual(cursor, companyManager::isInsolventAccount);
+                installmentLoanManager.processRealTimeAccrual(cursor, clock.getGameTimestamp(), companyManager::isInsolventAccount);
                 lastRealTimeAnchor = cursor;
                 // ponytail: keep the first recovery point, then coalesce fast batches; the five-second budget is checked only at complete economic boundaries.
                 if (lastCheckpointNanos == 0 || System.nanoTime() - lastCheckpointNanos >= 5_000_000_000L) {
@@ -402,6 +403,7 @@ public final class TradingFacade {
             }
         }
 
+        installmentLoanManager.processRealTimeAccrual(target, clock.getGameTimestamp(), companyManager::isInsolventAccount);
         Money endNetWorth = getPersonalNetWorth();
         LocalDate endDate = clock.getCurrentDate();
         long daysAbsent = java.time.temporal.ChronoUnit.DAYS.between(startDate, endDate);
@@ -440,6 +442,16 @@ public final class TradingFacade {
         if (companies.isEmpty()) return;
         long daysWithOperations = 0;
         Money cashflow = Money.zero(Currency.IDR);
+        JSONArray businessBalances = new JSONArray();
+        for (var company : companies) {
+            Account account = accounts.get(company.getAccountId());
+            if (account == null) continue;
+            businessBalances.put(new JSONObject().put("id", company.getId()).put("name", company.getName())
+                    .put("cash", account.getTotalCash(Currency.IDR).getAmount())
+                    .put("arrears", company.getPayrollArrears().getAmount())
+                    .put("fundingShortfallSince", company.getFundingShortfallSince() == null ? JSONObject.NULL : company.getFundingShortfallSince())
+                    .put("operating", company.isOperating()));
+        }
         for (long day = startDate.toEpochDay(); day < endDate.toEpochDay(); day++) {
             boolean recorded = false;
             for (var company : companies) {
@@ -453,7 +465,9 @@ public final class TradingFacade {
         }
         if (daysWithOperations > 0) report.put("companyOperations", new JSONObject().put("days", daysWithOperations)
                 .put("startDate", startDate.toString()).put("endDate", endDate.toString())
-                .put("netCashflow", cashflow.getAmount().toPlainString()));
+                .put("netCashflow", cashflow.getAmount().toPlainString()).put("businesses", businessBalances)
+                .put("personalCash", getPersonalAccount().getAvailableCash(Currency.IDR).getAmount())
+                .put("netWorth", getPersonalNetWorth().getAmount()));
     }
 
     private void markCompanyAbsence(long startedAt) {
@@ -563,6 +577,13 @@ public final class TradingFacade {
         return company;
     }
 
+    public synchronized JSONObject previewFoundCompany(String id, String sector, Money capital) throws JSONException {
+        Account personal = getPersonalAccount();
+        if (personal == null || clock == null) throw new IllegalStateException("Permainan belum siap");
+        return companyManager.previewFoundCompany(id, sector, capital, personal,
+                clock.getCurrentDate().toEpochDay(), getSectorPieMultiplier());
+    }
+
     public synchronized void transferCompanyCapital(String companyId, boolean toCompany, Money amount) {
         requirePlayerFinancialWritesAvailable();
         Account personal = getPersonalAccount();
@@ -617,6 +638,9 @@ public final class TradingFacade {
             Account account = accounts.get(company.getAccountId());
             if (account == null) throw new IllegalStateException("Akun perusahaan tidak tersedia");
             item.put("cash", account.getTotalCash(Currency.IDR).getAmount().toPlainString());
+            Money nextOperationGap = company.getPayrollArrears().add(company.calculateDailyPayroll())
+                    .add(company.calculateDailyOperatingCost()).subtract(account.getAvailableCash(Currency.IDR));
+            item.put("operatingFundingGap", nextOperationGap.getAmount().max(BigDecimal.ZERO));
             item.put("employeeCount", company.getEmployees().size());
             String ceoName = "Belum ada CEO";
             for (var employee : company.getEmployees()) if (employee.getRole() == com.tradingglobal3d.core.business.Employee.Role.CEO) ceoName = employee.getName();
@@ -2992,9 +3016,9 @@ public final class TradingFacade {
         // Akrual hasil reksa dana harian
         mutualFundManager.advanceDay(0.0, ledger, now);
 
-        // Akrual bunga dan penalti harian pinjaman tenor
-        installmentLoanManager.processRealTimeAccrual(realBoundary, companyManager::isInsolventAccount);
+        // Settlement berjalan satu detik sebelum pergantian tanggal jatuh tempo.
         installmentLoanManager.processDailyAccrual(now, companyManager::isInsolventAccount);
+        installmentLoanManager.processRealTimeAccrual(realBoundary, now + 1000, companyManager::isInsolventAccount);
 
         // Perpanjangan otomatis paket terminal riset jika jatuh tempo (A05)
         if (researchService != null) {
@@ -3435,6 +3459,7 @@ public final class TradingFacade {
             }
             financialStateChanged |= processMarginRisk(Math.max(0, eventReal));
         }
+        installmentLoanManager.processRealTimeAccrual(realEnd, clock.getGameTimestamp(), companyManager::isInsolventAccount);
         publishWorldProgress(startTimestamp, total, remaining, "PROCESSED");
         if (financialStateChanged && !deferSave) persistFinancialMutation();
         return !initialDate.equals(clock.getCurrentDate());
@@ -4214,7 +4239,14 @@ public final class TradingFacade {
 
         JSONObject career = new JSONObject().put("rank", careerManager.getCurrentRank().name())
                 .put("title", careerManager.getCurrentRank().getTitle()).put("days", careerManager.getDaysTraded())
+                .put("dailySalaryIdr", careerManager.getCurrentRank().getDailySalary().getAmount())
                 .put("reputation", careerManager.getReputationScore()).put("parametersProvisional", true);
+        for (var report : careerManager.getSessionReports()) {
+            if (!report.getSalaryReceived().isPositive()) continue;
+            career.put("firstSalary", new JSONObject().put("reportDate", report.getDate().toString())
+                    .put("amount", report.getSalaryReceived().getAmount()));
+            break;
+        }
         JSONArray missions = new JSONArray();
         for (com.tradingglobal3d.core.career.CareerMission mission : careerManager.getAllMissions()) {
             missions.put(new JSONObject().put("id", mission.getId()).put("title", mission.getTitle())
@@ -5680,6 +5712,7 @@ public final class TradingFacade {
         Account acc = accounts.get(loan.getAccountId());
         if (acc == null) throw new IllegalStateException("Akun peminjam tidak ditemukan");
         long now = clock != null ? clock.getGameTimestamp() : System.currentTimeMillis();
+        loan.processRealTimeAccrual(realTimeClock.millis(), now);
         JSONObject res = loan.makePayment(requestId, acc, amount, ledger, now);
         persistFinancialMutation();
         if (loan.isClosed()) {
@@ -5701,6 +5734,7 @@ public final class TradingFacade {
         Account acc = accounts.get(loan.getAccountId());
         if (acc == null) throw new IllegalStateException("Akun peminjam tidak ditemukan");
         long now = clock != null ? clock.getGameTimestamp() : System.currentTimeMillis();
+        loan.processRealTimeAccrual(realTimeClock.millis(), now);
         JSONObject res = loan.prepayFull(requestId, acc, ledger, now);
         persistFinancialMutation();
         if (loan.isClosed()) {
@@ -5715,6 +5749,7 @@ public final class TradingFacade {
         if (loan == null) throw new IllegalArgumentException("Kontrak pinjaman tidak ditemukan: " + loanId);
         requireOpenCompanyLoanAccount(loan.getAccountId());
         long now = clock != null ? clock.getGameTimestamp() : System.currentTimeMillis();
+        loan.processRealTimeAccrual(realTimeClock.millis(), now);
         JSONObject receipt = loan.restructure(additionalDays, now);
         careerManager.penalizeReputation(5);
         persistFinancialMutation();
@@ -5939,6 +5974,8 @@ public final class TradingFacade {
         status.put("grantAmountFormatted", dailyGrant.format());
         status.put("nextClaimAt", nextClaimAtMs);
         status.put("nextClaimAtLabel", "00.00 WIB");
+        status.put("streakCount", dailyStreakService.getCurrentStreak());
+        status.put("streakBroken", dailyStreakService.isStreakBroken());
         status.put("todayRealDate", todayReal.toString());
         status.put("lastClaimedDate", dailySponsorLastClaimedRealDate != null ? dailySponsorLastClaimedRealDate : JSONObject.NULL);
         return status;

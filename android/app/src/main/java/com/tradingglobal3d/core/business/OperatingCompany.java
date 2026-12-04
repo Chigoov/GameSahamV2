@@ -47,6 +47,7 @@ public final class OperatingCompany {
     private Money payrollArrearsWithoutDueDate = Money.zero(Currency.IDR);
     private final NavigableMap<Long, Money> payrollArrearsByDueDate = new TreeMap<>();
     private long lastOperationsDay = Long.MIN_VALUE;
+    private Long fundingShortfallSinceDay;
     private Money lastRevenue = Money.zero(Currency.IDR);
     private Money lastOperatingCost = Money.zero(Currency.IDR);
     private Money lastPayrollPaid = Money.zero(Currency.IDR);
@@ -132,6 +133,9 @@ public final class OperatingCompany {
     }
     public Money getPayrollArrears() { return payrollArrears; }
     public long getLastOperationsDay() { return lastOperationsDay; }
+    public String getFundingShortfallSince() {
+        return fundingShortfallSinceDay == null ? null : java.time.LocalDate.ofEpochDay(fundingShortfallSinceDay).toString();
+    }
 
     public boolean isOperating() { return insolvency == null; }
     public boolean isClosedByInsolvency() { return insolvency != null && "CLOSED".equals(insolvency.optString("status")); }
@@ -206,6 +210,9 @@ public final class OperatingCompany {
     }
     void completeOperations(long day, Money revenue, Money operatingCost, Money payrollPaid) {
         lastOperationsDay = day;
+        if (payrollArrears.isPositive() || operatingCost.isLessThan(calculateDailyOperatingCost())) {
+            if (fundingShortfallSinceDay == null) fundingShortfallSinceDay = day;
+        } else fundingShortfallSinceDay = null;
         lastRevenue = revenue;
         lastOperatingCost = operatingCost;
         lastPayrollPaid = payrollPaid;
@@ -333,6 +340,7 @@ public final class OperatingCompany {
         obj.put("payrollArrears", payrollArrears.getAmount().toPlainString());
         if (insolvency != null) obj.put("insolvency", getInsolvency());
         obj.put("lastOperationsDay", lastOperationsDay);
+        obj.put("fundingShortfallSince", getFundingShortfallSince() == null ? JSONObject.NULL : getFundingShortfallSince());
         obj.put("lastRevenue", lastRevenue.getAmount().toPlainString());
         obj.put("lastOperatingCost", lastOperatingCost.getAmount().toPlainString());
         obj.put("lastPayrollPaid", lastPayrollPaid.getAmount().toPlainString());
@@ -426,6 +434,11 @@ public final class OperatingCompany {
             }
         }
         comp.lastOperationsDay = obj.optLong("lastOperationsDay", Long.MIN_VALUE);
+        if (!obj.isNull("fundingShortfallSince")) {
+            comp.fundingShortfallSinceDay = java.time.LocalDate.parse(obj.getString("fundingShortfallSince")).toEpochDay();
+            if (comp.fundingShortfallSinceDay > comp.lastOperationsDay)
+                throw new IllegalArgumentException("Tanggal kekurangan kas usaha tidak sah");
+        }
         comp.lastRevenue = new Money(new BigDecimal(obj.optString("lastRevenue", "0")), Currency.IDR);
         comp.lastOperatingCost = new Money(new BigDecimal(obj.optString("lastOperatingCost", "0")), Currency.IDR);
         comp.lastPayrollPaid = new Money(new BigDecimal(obj.optString("lastPayrollPaid", "0")), Currency.IDR);

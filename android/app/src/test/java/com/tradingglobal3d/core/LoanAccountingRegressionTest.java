@@ -76,6 +76,9 @@ public class LoanAccountingRegressionTest {
         assertEquals(before, loan.exportState().toString());
         assertEquals(cash, account.getTotalCash(Currency.IDR));
         for (int day = 0; day < 9; day++) manager.processDailyAccrual();
+        long overdueAt = 1_792_756_800_000L;
+        manager.processRealTimeAccrual(overdueAt);
+        manager.processRealTimeAccrual(overdueAt + 86_400_000L);
         Money due = loan.getTotalPayoffAmount();
         assertTrue(loan.getAccruedPenalty().isPositive());
         for (int days : new int[]{0, -1}) {
@@ -105,7 +108,7 @@ public class LoanAccountingRegressionTest {
             BigDecimal penalty = BigDecimal.ZERO;
             BigDecimal cash = new BigDecimal("59950000");
             int days = 7, elapsedDays = 0;
-            BigDecimal assessedPenalty = BigDecimal.ZERO;
+            long checkedAt = 1_792_756_800_000L;
             BigDecimal[] installments = new BigDecimal[7];
             java.util.Arrays.fill(installments, new BigDecimal("1428571"));
             installments[6] = new BigDecimal("1428574");
@@ -116,13 +119,10 @@ public class LoanAccountingRegressionTest {
                     interest = interest.add(daily);
                     elapsedDays++;
                     days = Math.max(0, days - 1);
-                    BigDecimal overdue = BigDecimal.ZERO;
-                    for (int row = 0; row < installments.length; row++)
-                        if (row + 1 < elapsedDays) overdue = overdue.add(installments[row]);
-                    BigDecimal charged = overdue.multiply(new BigDecimal("0.0005")).setScale(0, RoundingMode.HALF_UP)
-                            .min(new BigDecimal("500000").subtract(assessedPenalty));
-                    assessedPenalty = assessedPenalty.add(charged);
-                    penalty = penalty.add(charged);
+                    checkedAt += 86_400_000L;
+                    manager.processRealTimeAccrual(checkedAt);
+                    for (int row = 0; row < installments.length && row + 2 < elapsedDays; row++)
+                        penalty = penalty.add(installments[row].multiply(new BigDecimal("0.05")).setScale(0, RoundingMode.HALF_UP));
                 } else {
                     BigDecimal payment = BigDecimal.valueOf(1000 + random.nextInt(50000));
                     Money amount = new Money(payment, Currency.IDR);
@@ -146,9 +146,12 @@ public class LoanAccountingRegressionTest {
                 if (action % 7 == 0) {
                     manager.restoreState(new JSONArray(manager.exportState().toString()));
                     loan = manager.getLoan(loan.getId());
+                    manager.processRealTimeAccrual(checkedAt - 86_400_000L);
+                    manager.processRealTimeAccrual(checkedAt);
                 }
                 assertEquals(new Money(cash, Currency.IDR), account.getTotalCash(Currency.IDR));
                 assertEquals(new Money(principal, Currency.IDR), loan.getRemainingPrincipal());
+                assertEquals(new Money(penalty, Currency.IDR), loan.getAccruedPenalty());
                 assertEquals(new Money(principal.add(interest).add(penalty), Currency.IDR), manager.getTotalOutstandingLiability(account.getId()));
                 assertEquals(days, loan.getRemainingDays());
                 assertTrue("seed=" + seed + " action=" + action, ledger.reconcile(account, Currency.IDR));

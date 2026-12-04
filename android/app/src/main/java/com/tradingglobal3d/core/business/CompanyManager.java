@@ -117,11 +117,43 @@ public final class CompanyManager {
         );
 
         // 3. Buat entitas perusahaan dan rekrut CEO awal
-        OperatingCompany company = new OperatingCompany(companyId, name, sector, accountId, 1);
-        company.addEmployee(new Employee("EMP-" + companyId + "-CEO", "Direktur Utama " + name, Employee.Role.CEO, 1));
+        OperatingCompany company = foundingCompany(companyId, name, sector);
         companies.put(companyId, company);
 
         return company;
+    }
+
+    private static OperatingCompany foundingCompany(String id, String name, String sector) {
+        OperatingCompany company = new OperatingCompany(id, name, sector, "ACC-" + id, 1);
+        company.addEmployee(new Employee("EMP-" + id + "-CEO", "Direktur Utama " + name, Employee.Role.CEO, 1));
+        return company;
+    }
+
+    public synchronized JSONObject previewFoundCompany(String id, String sector, Money capital, Account personal,
+            long day, double macroMultiplier) throws JSONException {
+        if (id == null || id.isBlank() || sector == null || sector.isBlank())
+            throw new IllegalArgumentException("Identitas dan sektor perusahaan wajib diisi");
+        if (capital.getCurrency() != Currency.IDR || capital.isLessThan(Money.of(25_000_000, Currency.IDR)))
+            throw new IllegalArgumentException("Modal pendirian perusahaan operasional minimal Rp 25.000.000");
+        OperatingCompany company = foundingCompany(id, id, sector);
+        Money payroll = company.calculateDailyPayroll();
+        Money operations = company.calculateDailyOperatingCost();
+        Money dailyFixedCost = payroll.add(operations);
+        Money firstRevenue = company.calculateDailyRevenue(day, macroMultiplier);
+        Money cash = capital;
+        int firstShortfall = 0;
+        // With a full payroll and operating budget, realized cashflow equals this operating forecast.
+        for (int i = 0; i < 30; i++) {
+            if (cash.isLessThan(dailyFixedCost)) { firstShortfall = i + 1; break; }
+            cash = cash.subtract(dailyFixedCost).add(company.calculateDailyRevenue(day + i, macroMultiplier));
+        }
+        Money remainingPersonal = personal.getAvailableCash(Currency.IDR).subtract(capital);
+        return new JSONObject().put("success", true).put("capital", capital.getAmount())
+                .put("personalAfterTransfer", remainingPersonal.getAmount()).put("affordable", !remainingPersonal.isNegative())
+                .put("payroll", payroll.getAmount()).put("operations", operations.getAmount())
+                .put("dailyFixedCost", dailyFixedCost.getAmount()).put("firstRevenue", firstRevenue.getAmount())
+                .put("firstNet", firstRevenue.subtract(dailyFixedCost).getAmount())
+                .put("firstShortfallDay", firstShortfall == 0 ? JSONObject.NULL : firstShortfall);
     }
 
     public synchronized void transferCapital(

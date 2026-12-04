@@ -255,7 +255,7 @@ public final class InstallmentLoanManager {
     }
 
     /**
-     * Memajukan waktu harian untuk seluruh pinjaman aktif (hitung bunga harian dan penalti jika jatuh tempo).
+     * Memajukan bunga dan jadwal cicilan menurut kalender game.
      */
     public synchronized void processDailyAccrual() {
         for (LoanContract l : loans.values()) {
@@ -274,12 +274,17 @@ public final class InstallmentLoanManager {
     }
 
     public synchronized void processRealTimeAccrual(long realTimestamp) {
-        processRealTimeAccrual(realTimestamp, accountId -> false);
+        for (LoanContract loan : loans.values()) loan.processRealTimeAccrual(realTimestamp);
     }
 
-    public synchronized void processRealTimeAccrual(long realTimestamp, java.util.function.Predicate<String> pausedAccount) {
+    public synchronized void startLegacyPenaltyClock(long realTimestamp) {
+        for (LoanContract loan : loans.values()) loan.startLegacyPenaltyClock(realTimestamp);
+    }
+
+    public synchronized void processRealTimeAccrual(long realTimestamp, long gameTimestamp,
+            java.util.function.Predicate<String> pausedAccount) {
         for (LoanContract loan : loans.values()) {
-            if (!pausedAccount.test(loan.getAccountId())) loan.processRealTimeAccrual(realTimestamp);
+            if (!pausedAccount.test(loan.getAccountId())) loan.processRealTimeAccrual(realTimestamp, gameTimestamp);
         }
     }
 
